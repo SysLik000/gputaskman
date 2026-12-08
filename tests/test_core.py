@@ -3884,6 +3884,216 @@ class ExplainTests(unittest.TestCase):
                         self.assertNotIn(windows_only, text)
 
 
+class MlxModelTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.blob = b"\0" * (4 * MiB)
+
+    def scan(self, detail, maps):
+        with patch("gputaskman.procinfo._memory_maps", return_value=list(maps)), \
+                patch("gputaskman.procinfo.read_gguf") as header:
+            ProcInspector().scan(detail)
+        header.assert_not_called()
+        return detail
+
+    def test_mapped_weights_are_named_from_the_folder_and_a_repo_id_confirms_them(self):
+        folder = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        shard = folder / "model-00001-of-00002.safetensors"
+        weights.write_bytes(self.blob)
+        shard.write_bytes(self.blob)
+        lib = self.root / "libmlx.dylib"
+        detail = ProcDetail(123, "python3", exe=str(self.root / "python3"), cmdline=[
+            "python3", "-u", "-m", "mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=10),
+                           SimpleNamespace(path=str(shard), rss=0),
+                           SimpleNamespace(path=str(lib), rss=0)])
+        self.assertEqual(detail.runtimes, ["MLX"])
+        self.assertEqual(detail.mlx_arg, "")
+        self.assertEqual(len(detail.models), 2)
+        for model in detail.models:
+            self.assertEqual(model.store_name, "mlx-community/Tiny")
+            self.assertEqual(model.sources, ["mapped", "cmdline"])
+            self.assertEqual(model.evidence, "confirmed (mapped+cmdline)")
+            self.assertEqual((model.kind, model.kind_hint, model.gguf), ("", "", False))
+        self.assertEqual(classify(detail, {}), "AI")
+        view = build_view(detail, 0, 0, None)
+        self.assertEqual([f.store_name for f in view.other_files], ["mlx-community/Tiny", "mlx-community/Tiny"])
+        self.assertEqual(view.models, [])
+        self.assertFalse(any(seg.kind == "weights" for seg in view.segments))
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail, view)
+        self.assertEqual(row.inside, "mlx-community/Tiny, mlx-community/Tiny")
+        s = snapshot()
+        s.procs[0] = row
+        data = to_dict(s)["processes"][0]
+        self.assertNotIn("mlx_model", data)
+        text = to_text(s)
+        self.assertIn("confirmed (mapped+cmdline)", text)
+        self.assertNotIn("launch arg:", text)
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "mlx-community/Tiny, mlx-community/Tiny")
+
+    def test_model_directory_names_the_mapped_file_it_contains(self):
+        folder = self.root / "Llama-3.2-1B-4bit"
+        folder.mkdir()
+        weights = folder / "weights.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", f"--model={folder}"])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=4)])
+        self.assertEqual(detail.models[0].store_name, "Llama-3.2-1B-4bit")
+        self.assertEqual(detail.models[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(detail.mlx_arg, "")
+        named_file = folder / "model.safetensors"
+        named_file.write_bytes(self.blob)
+        named = ProcDetail(123, "mlx_lm.server", cmdline=["mlx_lm.server", "--model", str(named_file)])
+        self.scan(named, [])
+        self.assertEqual(named.models[0].store_name, "Llama-3.2-1B-4bit")
+        self.assertEqual(named.models[0].sources, ["cmdline"])
+        self.assertEqual(named.models[0].evidence, "launch arg")
+        self.assertIsNone(named.models[0].resident)
+        self.assertEqual(named.mlx_arg, "")
+
+    def test_a_parent_directory_does_not_claim_the_models_inside_it(self):
+        folder = self.root / "models" / "Llama-3.2-1B-4bit"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", str(self.root / "models")])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.models[0].store_name, "Llama-3.2-1B-4bit")
+        self.assertEqual(detail.mlx_arg, "models")
+
+    def test_a_mapped_cache_blob_is_named_from_the_snapshot_symlink(self):
+        repo = self.root / "hub" / "models--mlx-community--Tiny"
+        weights = repo / "blobs" / "abc123"
+        shard = repo / "blobs" / "shard789"
+        token = repo / "blobs" / "tok456"
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(self.blob)
+        shard.write_bytes(self.blob)
+        token.write_bytes(self.blob)
+        snap = repo / "snapshots" / "rev"
+        snap.mkdir(parents=True)
+        (snap / "model.safetensors").symlink_to(os.path.relpath(weights, snap))
+        (snap / "model-00001-of-00002.safetensors").symlink_to(os.path.relpath(shard, snap))
+        (snap / "tokenizer.json").symlink_to(os.path.relpath(token, snap))
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo.is_gguf", return_value=False) as magic:
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=8),
+                               SimpleNamespace(path=str(shard), rss=4),
+                               SimpleNamespace(path=str(token), rss=1)])
+        self.assertNotIn(str(weights), [call.args[0] for call in magic.call_args_list])
+        self.assertNotIn(str(shard), [call.args[0] for call in magic.call_args_list])
+        self.assertEqual(sorted(m.path for m in detail.models), sorted((str(weights), str(shard))))
+        for model in detail.models:
+            self.assertEqual(model.store_name, "mlx-community/Tiny")
+            self.assertEqual(model.sources, ["mapped", "cmdline"])
+            self.assertEqual(model.evidence, "confirmed (mapped+cmdline)")
+            self.assertFalse(model.gguf)
+        self.assertEqual(detail.mlx_arg, "")
+
+    def test_a_symlinked_model_directory_matches_the_mapped_file(self):
+        real = self.root / "Llama-3.2-1B-4bit"
+        real.mkdir()
+        link = self.root / "current"
+        link.symlink_to(real, target_is_directory=True)
+        weights = real / "weights.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", str(link)])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(detail.models[0].store_name, "current")
+        self.assertEqual(detail.mlx_arg, "")
+
+    def test_a_local_folder_does_not_confirm_a_cached_copy_with_the_same_name(self):
+        (self.root / "mlx-community" / "Tiny").mkdir(parents=True)
+        cache = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        cached = cache / "model.safetensors"
+        cached.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.server", cmdline=["mlx_lm.server", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(cached), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.models[0].store_name, "mlx-community/Tiny")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_the_last_model_argument_is_the_one_that_counts(self):
+        first = self.root / "hub" / "models--org--B" / "snapshots" / "abc" / "model.safetensors"
+        second = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc" / "model.safetensors"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.write_bytes(self.blob)
+        second.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.server", cmdline=[
+            "mlx_lm.server", "--model", "org/B", "--model", "mlx-community/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(first), rss=1), SimpleNamespace(path=str(second), rss=1)])
+        by_name = {m.store_name: m.sources for m in detail.models}
+        self.assertEqual(by_name, {"org/B": ["mapped"], "mlx-community/Tiny": ["mapped", "cmdline"]})
+        self.assertEqual(detail.mlx_arg, "")
+
+    def test_a_named_file_is_not_repeated_as_a_sizeless_launch_argument(self):
+        other = self.root / "encoder.onnx"
+        other.write_bytes(b"onnx")
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", str(other)])
+        self.scan(detail, [])
+        self.assertEqual(detail.mlx_arg, "")
+        self.assertEqual([(m.sources, m.store_name) for m in detail.models], [(["cmdline"], None)])
+
+    def test_unmatched_model_argument_has_no_size_and_a_path_arg_stays_unproven(self):
+        folder = self.root / "MyModel"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        (folder / "tiny.safetensors").write_bytes(b"\0" * 32)
+        detail = ProcDetail(123, "python3", exe=str(self.root / "python3"), cmdline=[
+            "python3", "-m", "mlx_vlm.generate", "--model", "mlx-community/Tiny", str(weights)])
+        with patch("gputaskman.procinfo.installed_models", return_value=[]) as installed:
+            self.scan(detail, [SimpleNamespace(path=str(self.root / "libmlx.0.dylib"), rss=0),
+                               SimpleNamespace(path=str(folder / "tiny.safetensors"), rss=1)])
+        installed.assert_called_once()
+        self.assertEqual([m.path for m in detail.models], [str(weights)])
+        self.assertEqual(detail.models[0].sources, ["path-arg"])
+        self.assertIsNone(detail.models[0].store_name)
+        self.assertEqual(detail.models[0].evidence, "path-arg (not proven loaded)")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+        self.assertEqual(classify(detail, {}), "AI")
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail)
+        self.assertEqual(row.inside, "path-arg (unproven): model.safetensors, mlx-community/Tiny (launch arg)")
+        s = snapshot()
+        s.procs[0] = row
+        s.procs[0].llm = None
+        text = to_text(s)
+        self.assertIn("   launch arg: mlx-community/Tiny", text.splitlines())
+        data = to_dict(s)["processes"][0]
+        self.assertEqual(data["mlx_model"], "mlx-community/Tiny")
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "path-arg (unproven): model.safetensors, mlx-community/Tiny (launch arg)")
+
+    def test_other_runtimes_and_other_commands_are_unchanged(self):
+        folder = self.root / "MyModel"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "mlx-community/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertIsNone(detail.models[0].store_name)
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.mlx_arg, "")
+        self.assertEqual(detail.runtimes, ["PyTorch"])
+        untouched = ProcDetail(123, "llama-server", cmdline=["llama-server", "--model", "org/name"])
+        self.scan(untouched, [])
+        self.assertEqual(untouched.models, [])
+        self.assertEqual(untouched.mlx_arg, "")
+
+
 class FormatMetricTests(unittest.TestCase):
     """Device metrics render as integers by default; explicit specs and the JSON path are unaffected."""
 

@@ -104,9 +104,14 @@ class ProcRow:
             return ", ".join(parts)
         if self.detail.models:
             models = sorted(self.detail.models, key=lambda m: not m.has_model_evidence)
-            return ", ".join(("" if m.has_model_evidence else "path-arg (unproven): ") +
-                             (m.store_name or os.path.basename(m.path)) +
-                             (f" ({m.kind_label})" if m.kind_hint else "") for m in models[:2])
+            names = [(m.store_name or os.path.basename(m.path)) for m in models[:2]]
+            text = ", ".join(("" if m.has_model_evidence else "path-arg (unproven): ") + name +
+                             (f" ({m.kind_label})" if m.kind_hint else "") for m, name in zip(models[:2], names))
+            if self.detail.mlx_arg and self.detail.mlx_arg not in names:
+                text = f"{text}, {self.detail.mlx_arg} (launch arg)"
+            return text
+        if self.detail.mlx_arg:
+            return f"{self.detail.mlx_arg} (launch arg)"
         if self.detail.candidates:
             return "installed (unproven): " + ", ".join(
                 f"{m.store_name or os.path.basename(m.path)} {gb(m.size)}" +

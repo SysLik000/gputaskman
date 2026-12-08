@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import psutil
 
 from .gguf import is_gguf, read_gguf
-from .stores import store_name
+from .stores import hf_weight_name, store_name
 
 # (tag, library patterns: Windows DLLs, Linux shared objects with the version suffix removed, and macOS
 # dylibs, see _lib_name). Order = display priority (most specific first).
@@ -131,6 +131,7 @@ class ProcDetail:
     models: list[MappedModel] = field(default_factory=list)
     candidates: list[MappedModel] = field(default_factory=list)  # installed with the app, not proven loaded
     ports: list[int] = field(default_factory=list)
+    mlx_arg: str = ""  # mlx_lm/mlx_vlm --model with no mapped file: a launch argument, not a size or residency
     parents: list[int] | None = None  # parent PIDs, looked up once (each lookup enumerates all processes)
     access_denied: bool = False
     maps_time: float = 0.0  # when memory maps were last scanned
@@ -252,6 +253,118 @@ def target_path(pid: int | None, path: str) -> str | None:
     cwd = _process_cwd(pid)
     joined = os.path.join(cwd, path) if cwd else ""
     return joined if os.path.isabs(joined) else None
+
+
+_PY = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.I)
+_MLX_WEIGHT = re.compile(r"^model(?:-\d{1,5}-of-\d{1,5})?\.safetensors$", re.I)
+_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,96}/[A-Za-z0-9][A-Za-z0-9._-]{0,96}$")
+
+
+def _mlx_tool(name: str) -> bool:
+    base = os.path.basename(name).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base in ("mlx_lm", "mlx_vlm") or base.startswith(("mlx_lm.", "mlx_vlm."))
+
+
+def _mlx_command(cmd: list[str]) -> bool:
+    if not cmd:
+        return False
+    if _mlx_tool(cmd[0]):
+        return True
+    if not _PY.fullmatch(os.path.basename(cmd[0])):
+        return False
+    args, i = cmd[1:], 0
+    while i < len(args):
+        if args[i] in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
+            i += 1
+            continue
+        if args[i] in ("-X", "-W") and i + 1 < len(args):
+            i += 2
+            continue
+        break
+    if i < len(args) and args[i] == "-m" and i + 1 < len(args):
+        return _mlx_tool(args[i + 1])
+    return i < len(args) and _mlx_tool(args[i])
+
+
+def _mlx_model_arg(cmd: list[str]) -> str:
+    """The last --model value of an mlx_lm/mlx_vlm command. python -m is the module, not the model."""
+    if not _mlx_command(cmd):
+        return ""
+    found = ""
+    for i, token in enumerate(cmd):
+        key, sep, value = token.partition("=")
+        if key != "--model":
+            continue
+        val = value if sep else (cmd[i + 1] if i + 1 < len(cmd) else "")
+        if val and not val.startswith("-") and "\0" not in val and "://" not in val:
+            found = val
+    return found
+
+
+def _repo_id(value: str) -> bool:
+    return os.path.splitext(value)[1].lower() not in MODEL_EXTS and bool(_REPO_ID.fullmatch(value))
+
+
+def _launch_label(arg: str, directory: str | None) -> str:
+    if _repo_id(arg):
+        return arg
+    if directory:
+        return os.path.basename(os.path.normpath(directory)) or arg
+    return os.path.basename(os.path.normpath(arg)) or arg
+
+
+def _model_dir(arg: str, pid: int | None) -> str | None:
+    path = arg if os.path.isabs(arg) else target_path(pid, arg)
+    return path if path and os.path.isdir(path) else None
+
+
+def _direct_child(path: str, directory: str) -> bool:
+    """The file sits in the model directory itself. A parent folder of many models does not name them."""
+    try:
+        # realpath: macOS reports /private/var for a mapping made through /var.
+        return os.path.realpath(os.path.dirname(path)) == os.path.realpath(directory)
+    except (OSError, ValueError):
+        return False
+
+
+def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> str:
+    """Name mapped MLX weights. An unmatched --model value is a launch argument, with no byte size."""
+    arg = _mlx_model_arg(cmd)
+    if not runtime and not arg:
+        return ""
+    directory = _model_dir(arg, pid) if arg else None
+    named = None
+    if arg and directory is None:
+        named = arg if os.path.isabs(arg) else target_path(pid, arg)
+        if not named or not os.path.isfile(named):
+            named = None
+    named_key = file_key(named) if named else None
+    matched = named_key is not None and named_key in models
+    for model in models.values():
+        safetensors = model.path.lower().endswith(".safetensors")
+        if not safetensors and not model.store_name:
+            continue
+        if "mapped" not in model.sources and "cmdline" not in model.sources:
+            continue  # a path-arg stays informational and keeps whatever name it already has
+        inside = directory is not None and _direct_child(model.path, directory)
+        same_file = named_key is not None and file_key(model.path) == named_key
+        # A repo id matches a cache name only when it did not resolve to a local folder or file.
+        hit = bool(arg) and ((directory is None and named is None and model.store_name == arg) or inside or same_file)
+        if hit and "mapped" in model.sources:
+            model.add_source("cmdline")
+        if hit:
+            matched = True
+        weight = safetensors and bool(_MLX_WEIGHT.match(os.path.basename(model.path)))
+        if model.store_name or not (hit or ((runtime or arg) and weight)):
+            continue
+        parent = os.path.basename(os.path.dirname(model.path))
+        if directory and inside:
+            model.store_name = _launch_label(arg, directory)
+        elif weight and parent not in ("", ".", os.sep):
+            model.store_name = parent
+    return "" if matched or not arg else _launch_label(arg, directory)
 
 
 def _models_from_cmdline(cmd: list[str], pid: int | None = None) -> list[str]:
@@ -575,6 +688,10 @@ class ProcInspector:
                 size = os.path.getsize(path)
             except OSError:
                 continue
+            weight_name = hf_weight_name(path)
+            if weight_name and size >= 4 * MiB:
+                models[file_key(path)] = make_model(path, size, m.rss, False, "mapped", weight_name)
+                continue
             gg = is_gguf(path) if (ext in (".gguf", "") or size > 64 * MiB) else False
             if not (gg or ext in MODEL_EXTS):
                 continue
@@ -594,6 +711,7 @@ class ProcInspector:
             else:
                 models[key] = model
         d.runtimes = _match_runtimes(dlls)
+        d.mlx_arg = _apply_mlx(models, d.cmdline, d.pid, "MLX" in d.runtimes)
         d.models = sorted(models.values(), key=lambda m: (not m.has_model_evidence, -m.size))
         ai = any(r in AI_RUNTIMES for r in d.runtimes)
         d.candidates = installed_models(d.exe) if ai and not d.has_model_evidence else []
