@@ -1036,7 +1036,7 @@ def _model_label(proc: dict) -> str:
 def _file_labels(proc: dict) -> list[str]:
     files = proc.get("model_files") if isinstance(proc.get("model_files"), list) else []
     shown = []
-    for model in files[:2]:
+    for model in files:
         if not isinstance(model, dict):
             continue
         sources = model.get("sources") if isinstance(model.get("sources"), list) else []
@@ -1044,11 +1044,16 @@ def _file_labels(proc: dict) -> list[str]:
         if not name and isinstance(model.get("path"), str):
             name = os.path.basename(model["path"])
         name = _plain(name)
-        if not name:
+        if not name or name in shown:
             continue
         confirmed = any(source in ("api", "mapped", "cmdline") for source in sources)
         if "path-arg" in sources and not confirmed:
-            shown.append(f"path-arg (unproven): {name}")
+            label = f"path-arg (unproven): {name}"
         else:
-            shown.append(name)
+            label = name
+        if label in shown:
+            continue
+        shown.append(label)
+        if len(shown) == 2:
+            break
     return shown

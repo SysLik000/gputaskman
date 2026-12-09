@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import os
 import re
@@ -276,11 +277,12 @@ def _mlx_command(cmd: list[str]) -> bool:
         return False
     args, i = cmd[1:], 0
     while i < len(args):
-        if args[i] in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
+        arg = args[i]
+        if arg in ("-u", "-B", "-E", "-s", "-S", "-I", "-O", "-OO"):
             i += 1
             continue
-        if args[i] in ("-X", "-W") and i + 1 < len(args):
-            i += 2
+        if arg.startswith("-X") or arg.startswith("-W"):
+            i += 2 if arg in ("-X", "-W") and i + 1 < len(args) else 1
             continue
         break
     if i < len(args) and args[i] == "-m" and i + 1 < len(args):
@@ -315,9 +317,31 @@ def _launch_label(arg: str, directory: str | None) -> str:
     return os.path.basename(os.path.normpath(arg)) or arg
 
 
-def _model_dir(arg: str, pid: int | None) -> str | None:
-    path = arg if os.path.isabs(arg) else target_path(pid, arg)
-    return path if path and os.path.isdir(path) else None
+def _resolved_model_arg(arg: str, pid: int | None) -> tuple[str | None, bool]:
+    """(absolute path or None, whether the cwd was readable or the argument is absolute).
+    A relative repo id whose cwd cannot be read is not ruled out."""
+    if os.path.isabs(arg):
+        return arg, True
+    cwd = _process_cwd(pid)
+    if not cwd:
+        return None, False
+    joined = os.path.join(cwd, arg)
+    return (joined if os.path.isabs(joined) else None), True
+
+
+def _checked_local(path: str) -> tuple[str | None, str | None, bool]:
+    """(directory or None, file or None, ruled out). A permission error is not absence."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return None, None, True
+    except OSError as exc:
+        return (None, None, True) if exc.errno == errno.ENOTDIR else (None, None, False)
+    if stat.S_ISDIR(mode):
+        return path, None, True
+    if stat.S_ISREG(mode):
+        return None, path, True
+    return None, None, True
 
 
 def _direct_child(path: str, directory: str) -> bool:
@@ -334,12 +358,11 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
     arg = _mlx_model_arg(cmd)
     if not runtime and not arg:
         return ""
-    directory = _model_dir(arg, pid) if arg else None
-    named = None
-    if arg and directory is None:
-        named = arg if os.path.isabs(arg) else target_path(pid, arg)
-        if not named or not os.path.isfile(named):
-            named = None
+    local, ruled_out = _resolved_model_arg(arg, pid) if arg else (None, True)
+    directory = named = None
+    if local:
+        directory, named, checked = _checked_local(local)
+        ruled_out = ruled_out and checked
     named_key = file_key(named) if named else None
     matched = named_key is not None and named_key in models
     for model in models.values():
@@ -350,8 +373,9 @@ def _apply_mlx(models: dict, cmd: list[str], pid: int | None, runtime: bool) -> 
             continue  # a path-arg stays informational and keeps whatever name it already has
         inside = directory is not None and _direct_child(model.path, directory)
         same_file = named_key is not None and file_key(model.path) == named_key
-        # A repo id matches a cache name only when it did not resolve to a local folder or file.
-        hit = bool(arg) and ((directory is None and named is None and model.store_name == arg) or inside or same_file)
+        # A repo id matches a cache name only when the local path was checked and is neither a folder nor a file.
+        hit = bool(arg) and ((ruled_out and directory is None and named is None and model.store_name == arg)
+                             or inside or same_file)
         if hit and "mapped" in model.sources:
             model.add_source("cmdline")
         if hit:

@@ -103,30 +103,33 @@ def _hf_weight_blobs(repo_dir: str, name: str) -> dict[str, str]:
     except OSError:
         _hf_blob_cache[key] = (now, found)
         return found
-    with commits:
-        for commit in commits:
-            if budget < 0:
-                break
-            budget -= 1
-            try:
-                if not commit.is_dir(follow_symlinks=False):
+    try:
+        with commits:
+            for commit in commits:
+                if budget < 0:
+                    break
+                budget -= 1
+                try:
+                    if not commit.is_dir(follow_symlinks=False):
+                        continue
+                    entries = os.scandir(commit.path)
+                except OSError:
                     continue
-                entries = os.scandir(commit.path)
-            except OSError:
-                continue
-            with entries:
-                for entry in entries:
-                    if budget < 0:
-                        break
-                    budget -= 1
-                    if not _HF_WEIGHT.match(entry.name):
-                        continue
-                    try:
-                        target = os.path.basename(os.readlink(entry.path))
-                    except OSError:
-                        continue
-                    if target:
-                        found.setdefault(target, name)
+                with entries:
+                    for entry in entries:
+                        if budget < 0:
+                            break
+                        budget -= 1
+                        if not _HF_WEIGHT.match(entry.name):
+                            continue
+                        try:
+                            target = os.path.basename(os.readlink(entry.path))
+                        except OSError:
+                            continue
+                        if target:
+                            found.setdefault(target, name)
+    except OSError:
+        pass
     _hf_blob_cache[key] = (now, found)
     return found
 

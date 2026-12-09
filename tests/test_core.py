@@ -3908,9 +3908,10 @@ class MlxModelTests(unittest.TestCase):
         lib = self.root / "libmlx.dylib"
         detail = ProcDetail(123, "python3", exe=str(self.root / "python3"), cmdline=[
             "python3", "-u", "-m", "mlx_lm.generate", "--model", "mlx-community/Tiny"])
-        self.scan(detail, [SimpleNamespace(path=str(weights), rss=10),
-                           SimpleNamespace(path=str(shard), rss=0),
-                           SimpleNamespace(path=str(lib), rss=0)])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=10),
+                               SimpleNamespace(path=str(shard), rss=0),
+                               SimpleNamespace(path=str(lib), rss=0)])
         self.assertEqual(detail.runtimes, ["MLX"])
         self.assertEqual(detail.mlx_arg, "")
         self.assertEqual(len(detail.models), 2)
@@ -3925,7 +3926,7 @@ class MlxModelTests(unittest.TestCase):
         self.assertEqual(view.models, [])
         self.assertFalse(any(seg.kind == "weights" for seg in view.segments))
         row = ProcRow(123, "python3", "AI", ProcGpu(), detail, view)
-        self.assertEqual(row.inside, "mlx-community/Tiny, mlx-community/Tiny")
+        self.assertEqual(row.inside, "mlx-community/Tiny")
         s = snapshot()
         s.procs[0] = row
         data = to_dict(s)["processes"][0]
@@ -3934,7 +3935,7 @@ class MlxModelTests(unittest.TestCase):
         self.assertIn("confirmed (mapped+cmdline)", text)
         self.assertNotIn("launch arg:", text)
         from gputaskman.replay import _model_label
-        self.assertEqual(_model_label(data), "mlx-community/Tiny, mlx-community/Tiny")
+        self.assertEqual(_model_label(data), "mlx-community/Tiny")
 
     def test_model_directory_names_the_mapped_file_it_contains(self):
         folder = self.root / "Llama-3.2-1B-4bit"
@@ -3983,7 +3984,8 @@ class MlxModelTests(unittest.TestCase):
         (snap / "model-00001-of-00002.safetensors").symlink_to(os.path.relpath(shard, snap))
         (snap / "tokenizer.json").symlink_to(os.path.relpath(token, snap))
         detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
-        with patch("gputaskman.procinfo.is_gguf", return_value=False) as magic:
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                patch("gputaskman.procinfo.is_gguf", return_value=False) as magic:
             self.scan(detail, [SimpleNamespace(path=str(weights), rss=8),
                                SimpleNamespace(path=str(shard), rss=4),
                                SimpleNamespace(path=str(token), rss=1)])
@@ -4010,6 +4012,60 @@ class MlxModelTests(unittest.TestCase):
         self.assertEqual(detail.models[0].store_name, "current")
         self.assertEqual(detail.mlx_arg, "")
 
+    def test_an_unsearchable_local_folder_does_not_confirm_a_repo_id(self):
+        hidden = self.root / "mlx-community"
+        (hidden / "Tiny").mkdir(parents=True)
+        cache = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        weights = cache / "model.safetensors"
+        weights.write_bytes(self.blob)
+        self.addCleanup(hidden.chmod, 0o755)
+        hidden.chmod(0)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_an_unreadable_cwd_does_not_confirm_a_repo_id(self):
+        folder = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=""):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_joined_python_flags_still_reach_the_module(self):
+        for flags in (["-Xfrozen_modules=off", "-Wignore"], ["-X", "frozen_modules=off", "-W", "ignore"]):
+            detail = ProcDetail(123, "python3", cmdline=[
+                "python3", *flags, "-m", "mlx_lm.generate", "--model", "mlx-community/Tiny"])
+            self.scan(detail, [])
+            self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_a_snapshot_listing_error_does_not_raise(self):
+        class Broken:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                raise OSError("listing failed")
+
+        blob = self.root / "hub" / "models--org--Repo" / "blobs" / "abc"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(self.blob)
+        from gputaskman.stores import _hf_blob_cache, hf_weight_name
+        _hf_blob_cache.clear()
+        with patch("gputaskman.stores.os.scandir", return_value=Broken()):
+            self.assertIsNone(hf_weight_name(str(blob)))
+
     def test_a_local_folder_does_not_confirm_a_cached_copy_with_the_same_name(self):
         (self.root / "mlx-community" / "Tiny").mkdir(parents=True)
         cache = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
@@ -4033,7 +4089,8 @@ class MlxModelTests(unittest.TestCase):
         second.write_bytes(self.blob)
         detail = ProcDetail(123, "mlx_lm.server", cmdline=[
             "mlx_lm.server", "--model", "org/B", "--model", "mlx-community/Tiny"])
-        self.scan(detail, [SimpleNamespace(path=str(first), rss=1), SimpleNamespace(path=str(second), rss=1)])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(first), rss=1), SimpleNamespace(path=str(second), rss=1)])
         by_name = {m.store_name: m.sources for m in detail.models}
         self.assertEqual(by_name, {"org/B": ["mapped"], "mlx-community/Tiny": ["mapped", "cmdline"]})
         self.assertEqual(detail.mlx_arg, "")
