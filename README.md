@@ -1217,7 +1217,8 @@ reading is NVML's memory-activity percentage, **not measured bandwidth in GB/s**
 | vLLM | Recognized launch/worker signatures; `/v1/models` identifiers from an own listener or a verified parent, labelled API-reported, never worker residency or memory placement. Running/waiting requests and KV-cache pool usage from `/metrics`, labelled runtime-reported for the server's engine, not per worker, per GPU or GPU memory. Prompt and generation token rates derived from two `/metrics` counter readings (null until then). Fixture-tested, including a real lightweight child process and HTTP listener; live Linux single-GPU and TP hardware **not validated** |
 | Foundry Local | Recognized `foundrylocald` daemon; `/models/loaded` IDs from its own listener, labelled API-reported. No catalog-as-loaded fallback, model byte estimates or per-GPU placement claim. Live-checked with Foundry Local 0.14 on Snapdragon; see below |
 | stable-diffusion.cpp (`--diffusion-model`) | Diffusion, text-encoder and VAE files from launch arguments; no LLM memory breakdown |
-| Hugging Face cache | `models--org--repo` paths are named `org/repo` |
+| Hugging Face cache | `models--org--repo` snapshot paths are named `org/repo`. A blob is named the same way when a snapshot symlink lists it as `model.safetensors` (or a numbered shard); the blob file is not read |
+| MLX | With `libmlx` loaded, or an `mlx_lm` / `mlx_vlm` command, the last `--model` is a launch argument (`mlx_model` in JSON, no size). A mapped `model.safetensors` (including a numbered shard or a cache blob named as above) is named from its folder or that repo, and a matching `--model` is `cmdline` evidence for that file. Live on an M2 Ultra (macOS 26.7.1, mlx 0.32.5, mlx-lm 0.32.2): `mlx_lm.server --model mlx-community/SmolLM-135M-Instruct-4bit` reported 79,331,328 GPU bytes and the launch argument, with `model_files` empty. The mapped-file path is fixture-tested |
 | Other AI runtimes | DLL detection, plus model files installed with the app (marked *not proven loaded*) |
 | Unknown apps / custom server flags | Validated model-like file paths in launch arguments, marked `path-arg` (*not proven loaded*); no runtime tag required |
 | Handy | Reads selected model from settings and bounded load/start/preview/unload events from `handy.log`; selection is not load evidence and log events are historical, not proof of current residency |
@@ -1651,7 +1652,7 @@ downloads are bundled in this repository.
   the Windows counters would supply for a WDDM GPU.
 - Intel `xe` device-wide telemetry and controlled-load/shared-buffer validation of its per-process
   counters; Intel validation beyond the Arc A770 / UHD 730 pair.
-- macOS: a portable build, Intel Mac hardware validation, and Ollama/llama.cpp/MLX validation.
+- macOS: a portable build, Intel Mac hardware validation, and Ollama/llama.cpp validation. MLX launch-argument naming was checked live on an M2 Ultra: the loaded server kept its weights in GPU memory and the row showed the launch argument.
 - WSL: per-process GPU load for Linux rows, and Ollama's systemd journal as a log source.
 - Live throughput deltas, LM Studio validation, and per-model context accounting.
 - Opt-in ETW file-open tracing to name models loaded by read-and-close runtimes (any whisper or ONNX

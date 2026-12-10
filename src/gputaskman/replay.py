@@ -1014,18 +1014,29 @@ def _note(proc: dict) -> str:
 
 def _model_label(proc: dict) -> str:
     llm = proc.get("llm") if isinstance(proc.get("llm"), dict) else None
-    if llm and isinstance(llm.get("models"), list):
-        labels = []
-        for model in llm["models"]:
+    listed = llm.get("models") if isinstance(llm, dict) else None
+    shown = []
+    if isinstance(listed, list) and listed:
+        for model in listed:
             if not isinstance(model, dict):
                 continue
             name = model.get("label") or model.get("name")
             if isinstance(name, str) and name:
-                labels.append(_plain(name))
-        return ", ".join(labels)
+                shown.append(_plain(name))
+    else:
+        shown.extend(_file_labels(proc))
+    extra = proc.get("mlx_model")
+    if isinstance(extra, str) and extra:
+        extra = _plain(extra)
+        if extra and extra not in shown:
+            shown.append(f"{extra} (launch arg)")
+    return ", ".join(shown)
+
+
+def _file_labels(proc: dict) -> list[str]:
     files = proc.get("model_files") if isinstance(proc.get("model_files"), list) else []
     shown = []
-    for model in files[:2]:
+    for model in files:
         if not isinstance(model, dict):
             continue
         sources = model.get("sources") if isinstance(model.get("sources"), list) else []
@@ -1033,11 +1044,16 @@ def _model_label(proc: dict) -> str:
         if not name and isinstance(model.get("path"), str):
             name = os.path.basename(model["path"])
         name = _plain(name)
-        if not name:
+        if not name or name in shown:
             continue
         confirmed = any(source in ("api", "mapped", "cmdline") for source in sources)
         if "path-arg" in sources and not confirmed:
-            shown.append(f"path-arg (unproven): {name}")
+            label = f"path-arg (unproven): {name}"
         else:
-            shown.append(name)
-    return ", ".join(shown)
+            label = name
+        if label in shown:
+            continue
+        shown.append(label)
+        if len(shown) == 2:
+            break
+    return shown
