@@ -129,6 +129,11 @@ uv run --locked gputaskman --json
 1. Bump `project.version` in `pyproject.toml`, run `uv lock`, then confirm with `uv lock --check`.
 2. Run the tests, commit `Release vX.Y.Z`, and push `main`.
 3. `git tag -a vX.Y.Z -m "GPU Task Manager vX.Y.Z"` and `git push origin refs/tags/vX.Y.Z`.
+4. After PyPI publishes the release, update `Formula/gputaskman.rb`: set the source `url` and the
+   `gputaskman-wheel` resource to the new sdist and wheel, with SHA-256 values from
+   `https://pypi.org/pypi/gputaskman/X.Y.Z/json`. If `project.dependencies` changed, refresh the
+   other resources too. Check with `brew fetch --build-from-source` from a tap (it verifies every
+   checksum), then commit `Homebrew: gputaskman X.Y.Z` to `main`.
 
 `.github/workflows/release.yml` builds Windows x64/ARM64 and Linux x64/ARM64 archives, smoke-tests
 each extracted executable without Python, and publishes them together with checksums and generated
