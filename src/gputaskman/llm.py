@@ -35,6 +35,7 @@ _FLAGS = {
     "-c": "ctx", "--ctx-size": "ctx", "-ngl": "ngl", "--n-gpu-layers": "ngl", "--gpu-layers": "ngl",
     "-np": "parallel", "--parallel": "parallel", "-ctk": "ctk", "--cache-type-k": "ctk",
     "-ctv": "ctv", "--cache-type-v": "ctv", "--port": "port", "--log-file": "log_file",
+    "-sm": "split_mode", "--split-mode": "split_mode", "-dev": "device", "--device": "device",
 }
 _BOOL_FLAGS = {"--no-mmap": "no_mmap"}
 
@@ -747,6 +748,7 @@ class LlmView:
     kv_type: str = "f16"
     n_ctx: int | None = None
     spread: bool = False  # process holds measured VRAM on other discrete GPUs; segments show this GPU's share
+    placement_unknown: bool = False  # single-device launch, but no match to a GPU counter
 
     def label(self, i: int) -> str:
         """Best human name for models[i]: model-store name, else GGUF basename/name."""
@@ -970,42 +972,60 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     weights = sum(g.gpu_weight_bytes(ngl) for g in v.models if g.kind != "LoRA adapter")
     weights += sum(g.tensor_bytes for g in v.models if g.kind == "LoRA adapter")
     held = total + int(other_gpu_vram) if total is not None and other_gpus else total
-    spread = total is not None and other_gpus > 0 and other_gpu_vram > 0
-    v.spread = spread
-    if spread:
-        v.notes.append(f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other "
-                       f"GPU{'s' if other_gpus > 1 else ''}; model weights are compared with its VRAM on all of "
-                       "them. How weights and KV cache divide between the GPUs is not measured: the segments "
-                       "estimate this GPU's share in proportion to the process's VRAM on each GPU.")
-    short = held is not None and weights > held * 1.03 and held > 0
+    measured_peers = other_gpus > 0 and other_gpu_vram > 0
+    device = v.flags.get("device")
+    one_device = (v.flags.get("split_mode") == "none"
+                  or bool(device and device != "none" and not device.startswith("-") and "," not in device))
+    v.placement_unknown = (bool(v.models) and d.name.lower() in ("llama-server", "llama-server.exe")
+                           and one_device and bool(measured_peers or unread_gpus or unknown_gpus))
+    v.spread = total is not None and measured_peers and not v.placement_unknown
+    if v.spread or (v.placement_unknown and measured_peers):
+        peers = f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other GPU"
+        peers += "s" if other_gpus > 1 else ""
+        if v.spread:
+            peers += ("; model weights are compared with its VRAM on all of them. How weights and KV cache "
+                      "divide between the GPUs is not measured: the segments estimate this GPU's share in "
+                      "proportion to the process's VRAM on each GPU")
+        v.notes.append(peers + ".")
+    if v.placement_unknown:
+        v.notes.append("This llama-server launch selects one device for its main model, but that device cannot "
+                       "be matched to the OS GPU rows; per-GPU weights and KV estimates are omitted.")
+    short = not v.placement_unknown and held is not None and weights > held * 1.03 and held > 0
     if short:
         where = f" on {other_gpus + 1} GPUs" if held != total else ""
         v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(held)} of VRAM{where}: "
                        "partial offload, paging, or placement on another GPU may explain the gap.")
-    left_out = "the weights check and this GPU's share leave" if spread else "the weights check leaves"
-    if unread_gpus and (short or spread):
+    left_out = ""
+    if not v.placement_unknown:
+        left_out = (", and the weights check and this GPU's share leave it out" if v.spread
+                    else ", and the weights check leaves it out")
+    if unread_gpus and (short or v.spread or v.placement_unknown):
         v.notes.append(f"This process's VRAM on {unread_gpus} other GPU{'s' if unread_gpus > 1 else ''} is not "
-                       f"read while this GPU is shown, so it is unknown, not zero, and {left_out} it out.")
-    if unknown_gpus and (short or spread):
+                       f"read while this GPU is shown, so it is unknown, not zero{left_out}.")
+    if unknown_gpus and (short or v.spread or v.placement_unknown):
         v.notes.append(f"This process's VRAM on {unknown_gpus} other GPU{'s' if unknown_gpus > 1 else ''} is not "
-                       "measured (the driver hides it, or its owner is not proven), so it is unknown, not zero, "
-                       f"and {left_out} it out.")
+                       f"measured (the driver hides it, or its owner is not proven), so it is unknown, not zero{left_out}.")
     kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
-    share = ", this GPU's share" if spread else ""
-    if spread:  # layers, and the KV cache of each layer, are divided between the GPUs
+    share = ", this GPU's share" if v.spread else ""
+    if v.placement_unknown:
+        weights = kv = 0
+    elif v.spread:  # layers, and the KV cache of each layer, are divided between the GPUs
         weights, kv = weights * total // held, kv * total // held
     if total is not None and weights > total:
         weights = total  # the segments describe this GPU's VRAM only
     if weights:
         label = "weights" if len(v.models) == 1 else f"weights ({len(v.models)} files)"
-        v.segments.append(Segment(label + (f"{share} (est.)" if spread else ""), weights, "weights"))
+        v.segments.append(Segment(label + (f"{share} (est.)" if v.spread else ""), weights, "weights"))
     rest = total - weights if total is not None else None
     if rest is None:
         if kv:
             v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.", kv, "kv"))
-        v.notes.append("This process's VRAM total is unknown (WSL charges it to the VM on the Windows host, "
-                       "container ownership is inferred, or the driver hides per-process memory); "
-                       "segments are estimates from the model file and launch flags.")
+        note = ("This process's VRAM total is unknown (WSL charges it to the VM on the Windows host, "
+                "container ownership is inferred, or the driver hides per-process memory)")
+        v.notes.append(note + ("." if v.placement_unknown else
+                               "; segments are estimates from the model file and launch flags."))
+    elif v.placement_unknown and rest > 0:
+        v.segments.append(Segment("VRAM breakdown unknown", rest, "unknown"))
     elif kv and kv <= rest:
         swa = main.sliding_window if main else None
         v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}{share}",
