@@ -797,7 +797,11 @@ is divided across GPUs, though each GPU has its own counter and telemetry querie
 When one process holds measured VRAM on several discrete GPUs (llama.cpp `--tensor-split`), its
 model weights are compared with its VRAM on all of them. On each GPU, the inspector shows an
 estimated share of the weights and KV cache, in proportion to the process's VRAM on that GPU: not a
-measured placement. An integrated GPU takes no part on either side: its memory is system RAM.
+measured placement. If llama-server selects one device (`--split-mode none` or a single `--device`)
+and another GPU holds memory for the process or cannot be ruled out, the OS counters do not identify
+the selected runtime device. The inspector and JSON keep the measured VRAM but omit per-GPU weights
+and KV estimates rather than assigning a share to a GPU that may only hold a runtime context. An
+integrated GPU takes no part on either side: its memory is system RAM.
 When another discrete GPU's processes are not read by the shown collector (for example AMD or Intel
 DRM cards while an NVIDIA GPU is shown on native Linux, or a TCC GPU beside a WDDM GPU on Windows),
 a note says the process's VRAM on them is unknown whenever the check or the share depends on it. The

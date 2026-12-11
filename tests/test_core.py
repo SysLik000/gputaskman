@@ -2025,6 +2025,35 @@ class MultiGpuWeightTests(unittest.TestCase):
         self.assertEqual((rest.kind, rest.bytes), ("unknown", 25 * GiB - weights.bytes))
         self.assertIn("this GPU's share in proportion to the process's VRAM on each GPU", " ".join(v.notes))
 
+    def test_single_device_launch_does_not_assign_weights_or_kv_to_unmatched_gpus(self):
+        main, peer = 24_805_130_240, 192_184_320  # R9700 pair, issue 173
+        for flags in (["-sm", "none", "-mg", "1"], ["--device", "ROCm1"]):
+            for held, other in ((main, peer), (peer, main)):
+                with self.subTest(flags=flags, held=held):
+                    v = self.view(held, other, 1, ["llama-server.exe", "-c", "8192", *flags],
+                                  **{"attention.head_count": 8, "attention.head_count_kv": 8,
+                                     "attention.key_length": 128, "attention.value_length": 128})
+                    self.assertEqual([(s.kind, s.bytes) for s in v.segments], [("unknown", held)])
+                    self.assertEqual(v.models[0].gpu_weight_bytes(), 30 * GiB)
+                    notes = " ".join(v.notes)
+                    self.assertIn(f"also holds {gb(other)} of VRAM on 1 other GPU", notes)
+                    self.assertIn("per-GPU weights and KV estimates are omitted", notes)
+                    self.assertNotIn("Weights need", notes)
+
+    def test_single_device_with_unread_peer_does_not_guess_placement(self):
+        cmd = ["llama-server.exe", "-dev", "ROCm1"]
+        v = self.view(183 * MiB, 0, 0, cmd, unread=1)
+        self.assertEqual([(s.kind, s.bytes) for s in v.segments], [("unknown", 183 * MiB)])
+        self.assertIn("not read", " ".join(v.notes))
+        v = self.view(30 * GiB, 0, 0, cmd)
+        self.assertEqual((v.segments[0].kind, v.segments[0].bytes), ("weights", 30 * GiB))
+
+    def test_final_multi_device_options_still_use_proportional_estimates(self):
+        v = self.view(25 * GiB, 26 * GiB, 1,
+                      ["llama-server.exe", "-sm", "none", "-dev", "ROCm1",
+                       "--split-mode=layer", "--device=ROCm1,ROCm0"])
+        self.assertEqual(v.segments[0].label, "weights, this GPU's share (est.)")
+
     def test_kv_cache_is_shared_out_like_the_weights(self):
         v = self.view(25 * GiB, 26 * GiB, 1, ["llama-server.exe", "-c", "262144"],
                       **{"attention.head_count": 8, "attention.head_count_kv": 8,
@@ -3139,15 +3168,17 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cell.style == "bold red", red)
                     self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
 
-    async def test_inspector_model_table_labels_all_gpus_when_split(self):
+    async def test_inspector_model_table_labels_gpu_weight_estimates(self):
         model = gguf("qwen3", block_count=2, context_length=4096)
         model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}
-        for other, expected in ((0, "on GPU (est)"), (26 * GiB, "all GPUs (est)")):
-            with self.subTest(other=other), patch.object(GpuTaskManager, "poll"), \
+        for other, flags, expected in ((0, [], "on GPU (est)"), (26 * GiB, [], "all GPUs (est)"),
+                                       (26 * GiB, ["--split-mode=none"], "model estimate")):
+            with self.subTest(other=other, flags=flags), patch.object(GpuTaskManager, "poll"), \
                     patch("gputaskman.llm.read_gguf", return_value=model):
                 snap = snapshot()
                 row = snap.procs[0]
-                row.detail = ProcDetail(10, "llama-server.exe",
+                row.gpu.dedicated = 25 * GiB
+                row.detail = ProcDetail(10, "llama-server.exe", cmdline=["llama-server.exe", *flags],
                                         models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
                 row.llm = build_view(row.detail, 25 * GiB, 0, None, other_gpu_vram=other,
                                      other_gpus=1 if other else 0)
@@ -3161,7 +3192,14 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                     headers = [c.header for c in tables[0].columns]
                     self.assertIn(expected, headers)
                     text = "\n".join(str(r) for r in renderables if not hasattr(r, "columns"))
-                    if other:
+                    if flags:
+                        self.assertIn("VRAM breakdown unknown", text)
+                        self.assertNotIn("this GPU's share", text)
+                        saved = next(p for p in to_dict(snap)["processes"] if p["pid"] == row.pid)
+                        self.assertEqual(saved["vram_bytes"], 25 * GiB)
+                        self.assertEqual([(s["kind"], s["bytes"]) for s in saved["llm"]["segments"]],
+                                         [("unknown", 25 * GiB)])
+                    elif other:
                         self.assertIn("this GPU's share (est.)", text)
                         self.assertNotIn("on GPU (est)", headers)
                     else:
