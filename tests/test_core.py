@@ -3376,6 +3376,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
         Console(file=output, width=widget.content_size.width, color_system=None).print(widget.content)
         return output.getvalue()
 
+    def device_text(self, app):
+        widget = app.query_one("#device", Static)
+        output = io.StringIO()
+        Console(file=output, width=140, color_system=None).print(widget.content)
+        return output.getvalue()
+
     async def test_llama_server_gauges_label_runtime_pool_in_inspector(self):
         snap = snapshot()
         row = snap.procs[0]
@@ -3932,6 +3938,102 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertNotIn("GPU", table.columns)
                 self.assertEqual(table.row_count, 2)
+
+    async def test_gpu_filter_cycles_visible_devices_without_losing_history(self):
+        def row_keys(app):
+            return {str(key.value) for key in app.query_one("#procs").rows}
+
+        def gpu_snapshot(name, index, util, shared_vram, unique_pid, unique_name, used):
+            snap = snapshot()
+            snap.adapter = Adapter(index + 1, name, 0x10DE, 16 * GiB, 0, False)
+            snap.nv = NvDevice(index=index, name=name, util_gpu=util)
+            snap.vram_used = used
+            snap.procs = [
+                ProcRow(42, "shared.exe", "compute", ProcGpu(dedicated=shared_vram),
+                        ProcDetail(42, "shared.exe")),
+                ProcRow(unique_pid, unique_name, "compute", ProcGpu(dedicated=GiB),
+                        ProcDetail(unique_pid, unique_name)),
+            ]
+            return snap
+
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                first = gpu_snapshot("First GPU", 0, 10, 2 * GiB, 10, "only0.exe", 6 * GiB)
+                second = gpu_snapshot("Second GPU", 1, 80, 3 * GiB, 20, "only1.exe", 8 * GiB)
+                app.apply_all([first, second])
+                await pilot.pause()
+                table = app.query_one("#procs")
+                device = self.device_text(app)
+                charts = self.chart_text(app)
+                keys = row_keys(app)
+                for name in ("GPU 0", "GPU 1", "First GPU", "Second GPU"):
+                    self.assertIn(name, device)
+                self.assertIn("GPU 0", charts)
+                self.assertIn("GPU 1", charts)
+                self.assertEqual(table.get_cell("0:42", "VRAM").plain, "2.00 GB")
+                self.assertEqual(table.get_cell("1:42", "VRAM").plain, "3.00 GB")
+                self.assertTrue({"0:42", "1:42", "0:10", "1:20"} <= keys)
+                self.assertIn("~summary-0-0", keys)
+                self.assertIn("~summary-1-0", keys)
+                await pilot.press("g")
+                await pilot.pause()
+                device = self.device_text(app)
+                charts = self.chart_text(app)
+                keys = row_keys(app)
+                self.assertIn("GPU 0", device)
+                self.assertIn("First GPU", device)
+                self.assertNotIn("GPU 1", device)
+                self.assertNotIn("Second GPU", device)
+                self.assertIn("GPU 0", charts)
+                self.assertNotIn("GPU 1", charts)
+                self.assertTrue({"0:42", "0:10", "~summary-0-0"} <= keys)
+                self.assertFalse({"1:42", "1:20", "~summary-1-0"} & keys)
+                await pilot.press("g")
+                await pilot.pause()
+                device = self.device_text(app)
+                charts = self.chart_text(app)
+                keys = row_keys(app)
+                self.assertIn("GPU 1", device)
+                self.assertIn("Second GPU", device)
+                self.assertNotIn("GPU 0", device)
+                self.assertNotIn("First GPU", device)
+                self.assertIn("GPU 1", charts)
+                self.assertNotIn("GPU 0", charts)
+                self.assertEqual(table.get_cell("1:42", "GPU").plain, "1")
+                self.assertTrue({"1:42", "1:20", "~summary-1-0"} <= keys)
+                self.assertFalse({"0:42", "0:10", "~summary-0-0"} & keys)
+                table.move_cursor(row=table.get_row_index("1:42"))
+                await pilot.pause()
+                self.assertEqual(app.selected_key, "1:42")
+                self.assertIn("GPU 1", str(app.query_one("#inspector").border_title))
+                inspector = app.query_one("#inspector", Static).content.renderables[0].plain
+                self.assertIn("3.00 GB", inspector)
+                self.assertNotIn("2.00 GB", inspector)
+                first.nv.util_gpu = 20
+                second.nv.util_gpu = 90
+                app.apply_all([first, second])
+                await pilot.pause()
+                device = self.device_text(app)
+                self.assertIn("GPU 1", device)
+                self.assertNotIn("GPU 0", device)
+                self.assertEqual(app.selected_key, "1:42")
+                self.assertEqual(list(app._histories[0]["util"]), [10, 20])
+                self.assertEqual(list(app._histories[1]["util"]), [80, 90])
+                await pilot.press("g")
+                await pilot.pause()
+                device = self.device_text(app)
+                charts = self.chart_text(app)
+                keys = row_keys(app)
+                for name in ("GPU 0", "GPU 1", "First GPU", "Second GPU"):
+                    self.assertIn(name, device)
+                self.assertIn("GPU 0", charts)
+                self.assertIn("GPU 1", charts)
+                self.assertEqual(table.get_cell("0:42", "VRAM").plain, "2.00 GB")
+                self.assertEqual(table.get_cell("1:42", "VRAM").plain, "3.00 GB")
+                self.assertTrue({"0:42", "1:42", "0:10", "1:20"} <= keys)
+                self.assertEqual(list(app._histories[0]["util"]), [10, 20])
+                self.assertEqual(list(app._histories[1]["util"]), [80, 90])
 
     async def test_poll_collects_all_adapters_and_closes_each_collector(self):
         adapters = [Adapter(1, "first", 0x10DE, 16 * GiB, 0, False),
