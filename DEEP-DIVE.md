@@ -884,8 +884,8 @@ Model/runtime discovery is throttled, so newly loaded models may take about 15 s
 
 On multi-GPU systems, the TUI stacks a header and trend charts for each GPU and adds a **GPU**
 column to the combined process list. A process using two GPUs has a separate row for each;
-selecting a row inspects its memory on that GPU. Press `g` to focus the live dashboard on one
-original GPU slot, then again to return to All GPUs, without restarting or dropping history.
+selecting a row inspects its memory on that GPU. Press `g` to cycle All GPUs, GPU 0, GPU 1,
+and back to All, without restarting or dropping history.
 The GPU column keeps the session slot numbers. Single-GPU and `--gpu N` layouts are unchanged.
 Memory totals and histories stay separate per device; model files and runtime buffer logs
 can span devices and do not prove per-device model placement. Discovery's 150 ms scan budget
