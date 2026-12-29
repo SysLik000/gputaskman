@@ -232,8 +232,8 @@ Keys: `↑/↓` select · `s` or click a column label to sort (click again to re
 All eight trend charts are visible by default. They stack in narrow terminals and
 share rows when there is room. Click the **Charts** dropdown to show all charts or
 one metric; `c` cycles the same choices. On a multi-GPU session, the **GPU** dropdown
-beside Charts chooses All GPUs or one original slot; `g` cycles All GPUs, GPU 0, GPU 1,
-and back to All. The GPU dropdown is hidden for single-GPU and pinned `--gpu N` sessions.
+beside Charts chooses All GPUs or one original slot; `g` cycles All GPUs and each GPU
+in turn, then back to All. The GPU dropdown is hidden for single-GPU and pinned `--gpu N` sessions.
 
 A blank sample means no reading; zero is drawn at the baseline. Percentage charts use
 0–100%, temperature uses 0–120°C, and the power and clock scales are shown below the
@@ -314,7 +314,8 @@ class GpuTaskManager(App):
     #history { height: auto; border: round $secondary; padding: 0 1; }
     #chart-controls { height: 1; }
     #chart-label { width: 8; text-style: bold; }
-    #chart-mode { width: 1fr; max-width: 24; min-width: 14; }
+    #chart-mode { width: 24; }
+    #chart-mode.multi-gpu { width: 1fr; max-width: 24; min-width: 14; }
     #chart-mode SelectOverlay { border: solid $accent; padding: 0 1; }
     #gpu-label { width: 5; text-style: bold; }
     #gpu-mode { width: 1fr; max-width: 24; min-width: 14; }
@@ -405,7 +406,7 @@ class GpuTaskManager(App):
         self.hist_dec: deque = deque(maxlen=60)
         self.chart_idx = -1
         self.focused_gpu: int | None = None
-        self._gpu_select_options: tuple[tuple[str, int], ...] = ()
+        self._gpu_select_options: tuple[tuple[Text, int], ...] = ()
         self._auto_selected = False
 
     @property
@@ -431,12 +432,18 @@ class GpuTaskManager(App):
                         [("All charts", -1), *((self.CHARTS[index], index) for index in self.available_charts)],
                         value=-1, allow_blank=False, compact=True, id="chart-mode",
                     )
-                    yield Static("GPU", id="gpu-label")
-                    yield Select(
+                    gpu_label = Static("GPU", id="gpu-label")
+                    gpu_label.display = False
+                    yield gpu_label
+                    gpu_select = Select(
                         [("All GPUs", -1)],
                         value=-1, allow_blank=False, compact=True, id="gpu-mode",
                     )
-                    yield Static("Click to choose · c cycles", id="chart-hint")
+                    gpu_select.display = False
+                    yield gpu_select
+                    hint = Static("Click to choose · c cycles", id="chart-hint")
+                    hint.display = False
+                    yield hint
                 yield Static(id="charts")
                 yield Static(id="chart-note")
         table = DataTable(id="procs", cursor_type="row", zebra_stripes=True)
@@ -448,8 +455,8 @@ class GpuTaskManager(App):
         t = self.query_one("#procs", DataTable)
         self._set_columns(t, self.sorts[self.sort_idx][0])
         self.query_one("#device", Static).border_subtitle = f"v{__version__}"
+        self.watch(self.query_one("#gpu-mode", Select), "expanded", self._gpu_list_expanded, init=False)
         self._sync_gpu_selector()
-        self._update_chart_hint()
         t.focus()
         self.poll()
 
@@ -539,24 +546,37 @@ class GpuTaskManager(App):
     def _gpu_selector_open(self) -> bool:
         for widget_id in ("#chart-mode", "#gpu-mode"):
             selector = next(iter(self.query(widget_id)), None)
-            if isinstance(selector, Select) and (self.focused is selector or selector.expanded):
+            if isinstance(selector, Select) and selector.expanded:
                 return True
         return False
+
+    def _gpu_list_expanded(self, expanded: bool) -> None:
+        if not expanded:
+            self._sync_gpu_selector()
 
     def _sync_gpu_selector(self) -> None:
         selector = next(iter(self.query("#gpu-mode")), None)
         label = next(iter(self.query("#gpu-label")), None)
+        charts = next(iter(self.query("#chart-mode")), None)
         if not isinstance(selector, Select):
             return
-        multi = self._session_multi()
+        count = self._known_gpu_count()
+        multi = count is not None and count > 1
+        if isinstance(charts, Select):
+            charts.set_class(multi, "multi-gpu")
+        if not multi and selector.has_focus_within:
+            table = next(iter(self.query("#procs")), None)
+            if isinstance(table, DataTable):
+                table.focus()
         selector.display = multi
         if label is not None:
             label.display = multi
         if not multi:
             self._gpu_select_options = ()
+            self._update_chart_hint()
             return
-        options = (("All GPUs", -1), *(
-            (self._gpu_choice_label(index, snap), index) for index, snap in enumerate(self.snapshots)))
+        options = ((Text("All GPUs"), -1), *(
+            (Text(self._gpu_choice_label(index, snap)), index) for index, snap in enumerate(self.snapshots)))
         with selector.prevent(Select.Changed):
             if options != self._gpu_select_options and not selector.expanded:
                 selector.set_options(list(options))
@@ -566,11 +586,24 @@ class GpuTaskManager(App):
                 selector.value = wanted
         self._update_chart_hint()
 
+    def _known_gpu_count(self) -> int | None:
+        if self.gpu_index is not None:
+            return 1
+        if self.snapshots:
+            return len(self.snapshots)
+        return None
+
     def _update_chart_hint(self) -> None:
         hint = next(iter(self.query("#chart-hint")), None)
         if hint is None:
             return
-        if not self._session_multi():
+        count = self._known_gpu_count()
+        if count is None:
+            hint.display = self.size.width >= 100
+            if hint.display:
+                hint.update("Click to choose · c cycles")
+            return
+        if count < 2:
             hint.display = True
             hint.update("Click to choose · c cycles")
             return
@@ -582,7 +615,7 @@ class GpuTaskManager(App):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "cycle_gpu" and len(self.snapshots) < 2:
-            return None
+            return False
         return True
 
     def _set_columns(self, t: DataTable, sort_name: str) -> None:
@@ -1237,6 +1270,7 @@ class GpuTaskManager(App):
         s = self._row_snapshots.get(self.selected_key, self.snap)
         r = next((x for x in s.procs if x.key == self.selected_key), None) if s else None
         if r is None:
+            panel.border_title = ""
             panel.update(Text("Select a process (↑/↓) to see what's inside its GPU memory.  Press ? to learn what's knowable.", style="grey62"))
             return
         where = {"windows": "Windows PID ", "outside": "host PID ", "nvml": "host PID "}.get(r.origin, "") if r.host else ""
