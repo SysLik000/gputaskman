@@ -406,7 +406,6 @@ class GpuTaskManager(App):
         self.chart_idx = -1
         self.focused_gpu: int | None = None
         self._gpu_select_options: tuple[tuple[str, int], ...] = ()
-        self._syncing_gpu_select = False
         self._auto_selected = False
 
     @property
@@ -558,16 +557,13 @@ class GpuTaskManager(App):
             return
         options = (("All GPUs", -1), *(
             (self._gpu_choice_label(index, snap), index) for index, snap in enumerate(self.snapshots)))
-        if options != self._gpu_select_options and not selector.expanded:
-            selector.set_options(list(options))
-            self._gpu_select_options = options
-        wanted = -1 if self.focused_gpu is None else self.focused_gpu
-        if selector.value != wanted:
-            self._syncing_gpu_select = True
-            try:
+        with selector.prevent(Select.Changed):
+            if options != self._gpu_select_options and not selector.expanded:
+                selector.set_options(list(options))
+                self._gpu_select_options = options
+            wanted = -1 if self.focused_gpu is None else self.focused_gpu
+            if selector.value != wanted:
                 selector.value = wanted
-            finally:
-                self._syncing_gpu_select = False
         self._update_chart_hint()
 
     def _update_chart_hint(self) -> None:
@@ -1482,7 +1478,7 @@ class GpuTaskManager(App):
             self.chart_idx = event.value
             self.render_charts()
             return
-        if event.select.id == "gpu-mode" and not self._syncing_gpu_select:
+        if event.select.id == "gpu-mode":
             nxt = None if event.value < 0 else event.value
             if nxt != self.focused_gpu:
                 self.set_focused_gpu(nxt)

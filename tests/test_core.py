@@ -4237,6 +4237,118 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(str(hint.content), "Click to choose · c cycles")
                 self.assertFalse(app.query_one("#gpu-mode", Select).display)
 
+    async def test_gpu_selector_sync_does_not_refocus_in_a_loop(self):
+        def named(name, index, util):
+            snap = snapshot()
+            snap.adapter = Adapter(index + 1, name, 0x10DE, 16 * GiB, 0, False)
+            snap.nv = NvDevice(index=index, name=name, util_gpu=util)
+            snap.procs = [
+                ProcRow(10 + index, f"only{index}.exe", "compute", ProcGpu(dedicated=GiB),
+                        ProcDetail(10 + index, f"only{index}.exe")),
+            ]
+            return snap
+
+        async def settled(pilot, calls):
+            previous = calls[0]
+            for _ in range(12):
+                await pilot.pause()
+                if calls[0] == previous:
+                    await pilot.pause()
+                    self.assertEqual(calls[0], previous)
+                    return
+                previous = calls[0]
+            self.fail(f"set_focused_gpu kept rising: {calls[0]}")
+
+        def watch(app):
+            calls = [0]
+            original = app.set_focused_gpu
+
+            def counted(index):
+                calls[0] += 1
+                if calls[0] > 40:
+                    raise AssertionError(f"set_focused_gpu exceeded 40 calls: {calls[0]}")
+                return original(index)
+
+            app.set_focused_gpu = counted
+            return calls
+
+        with patch.object(GpuTaskManager, "poll"):
+            first, second = named("First GPU", 0, 10), named("Second GPU", 1, 80)
+            third = named("Third GPU", 2, 40)
+
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                app.apply_all([first, second])
+                await pilot.pause()
+                app.set_focused_gpu(1)
+                await pilot.pause()
+                calls = watch(app)
+                app.apply_all([first, second, third])
+                await settled(pilot, calls)
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertEqual(app.query_one("#gpu-mode", Select).value, 1)
+                self.assertLessEqual(calls[0], 2)
+
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                app.apply_all([first, second])
+                await pilot.pause()
+                app.set_focused_gpu(1)
+                await pilot.pause()
+                calls = watch(app)
+                renamed = named("Renamed GPU", 1, 80)
+                app.apply_all([first, renamed])
+                await settled(pilot, calls)
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertEqual(app.query_one("#gpu-mode", Select).value, 1)
+                self.assertEqual([label for label, _ in app.query_one("#gpu-mode", Select)._options][2],
+                                 "GPU 1: Renamed GPU")
+                self.assertLessEqual(calls[0], 2)
+
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                app.apply_all([first, second])
+                await pilot.pause()
+                calls = watch(app)
+                app.action_cycle_gpu()
+                app.action_cycle_gpu()
+                await settled(pilot, calls)
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertEqual(app.query_one("#gpu-mode", Select).value, 1)
+                self.assertEqual(calls[0], 2)
+
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                app.apply_all([first, second])
+                await pilot.pause()
+                selector = app.query_one("#gpu-mode", Select)
+                selector.expanded = True
+                await pilot.pause()
+                app.apply_all([first, second, third])
+                await pilot.pause()
+                calls = watch(app)
+                selector.value = 1
+                selector.expanded = False
+                await pilot.pause()
+                app.apply_all([first, second, third])
+                await settled(pilot, calls)
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertEqual(selector.value, 1)
+                self.assertEqual([value for _, value in selector._options], [-1, 0, 1, 2])
+                self.assertLessEqual(calls[0], 2)
+
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                app.apply_all([first, second])
+                await pilot.pause()
+                calls = watch(app)
+                app.query_one("#gpu-mode", Select).value = 1
+                app.apply_all([first, second])
+                await settled(pilot, calls)
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertEqual(app.query_one("#gpu-mode", Select).value, 1)
+                self.assertLessEqual(calls[0], 2)
+
     async def test_gpu_selector_is_hidden_for_single_and_pinned_sessions(self):
         adapters = [Adapter(1, "first", 0x10DE, 16 * GiB, 0, False),
                     Adapter(2, "second", 0x10DE, 8 * GiB, 0, False)]
