@@ -310,8 +310,11 @@ class GpuTaskManager(App):
     #history { height: auto; border: round $secondary; padding: 0 1; }
     #chart-controls { height: 1; }
     #chart-label { width: 8; text-style: bold; }
-    #chart-mode { width: 24; }
+    #chart-mode { width: 1fr; max-width: 24; min-width: 14; }
     #chart-mode SelectOverlay { border: solid $accent; padding: 0 1; }
+    #gpu-label { width: 5; text-style: bold; }
+    #gpu-mode { width: 1fr; max-width: 24; min-width: 14; }
+    #gpu-mode SelectOverlay { border: solid $accent; padding: 0 1; }
     #chart-hint { width: 1fr; color: $text-muted; }
     #charts { height: auto; }
     #chart-note { height: auto; color: $text-muted; }
@@ -398,6 +401,8 @@ class GpuTaskManager(App):
         self.hist_dec: deque = deque(maxlen=60)
         self.chart_idx = -1
         self.focused_gpu: int | None = None
+        self._gpu_select_options: tuple[tuple[str, int], ...] = ()
+        self._syncing_gpu_select = False
         self._auto_selected = False
 
     @property
@@ -423,6 +428,11 @@ class GpuTaskManager(App):
                         [("All charts", -1), *((self.CHARTS[index], index) for index in self.available_charts)],
                         value=-1, allow_blank=False, compact=True, id="chart-mode",
                     )
+                    yield Static("GPU", id="gpu-label")
+                    yield Select(
+                        [("All GPUs", -1)],
+                        value=-1, allow_blank=False, compact=True, id="gpu-mode",
+                    )
                     yield Static("Click to choose · c cycles", id="chart-hint")
                 yield Static(id="charts")
                 yield Static(id="chart-note")
@@ -435,6 +445,7 @@ class GpuTaskManager(App):
         t = self.query_one("#procs", DataTable)
         self._set_columns(t, self.sorts[self.sort_idx][0])
         self.query_one("#device", Static).border_subtitle = f"v{__version__}"
+        self._sync_gpu_selector()
         t.focus()
         self.poll()
 
@@ -515,6 +526,43 @@ class GpuTaskManager(App):
         self.render_dashboard()
         self.render_table(self.snap)
         self.render_inspector()
+        self._sync_gpu_selector()
+
+    def _gpu_choice_label(self, index: int, snap: Snapshot) -> str:
+        name = snap.adapter.name if snap.adapter else (snap.nv.name if snap.nv else "GPU")
+        return f"GPU {index}: {name}"
+
+    def _gpu_selector_open(self) -> bool:
+        for widget_id in ("#chart-mode", "#gpu-mode"):
+            selector = next(iter(self.query(widget_id)), None)
+            if isinstance(selector, Select) and (self.focused is selector or selector.expanded):
+                return True
+        return False
+
+    def _sync_gpu_selector(self) -> None:
+        selector = next(iter(self.query("#gpu-mode")), None)
+        label = next(iter(self.query("#gpu-label")), None)
+        if not isinstance(selector, Select):
+            return
+        multi = self._session_multi()
+        selector.display = multi
+        if label is not None:
+            label.display = multi
+        if not multi:
+            self._gpu_select_options = ()
+            return
+        options = (("All GPUs", -1), *(
+            (self._gpu_choice_label(index, snap), index) for index, snap in enumerate(self.snapshots)))
+        if options != self._gpu_select_options and not selector.expanded:
+            selector.set_options(list(options))
+            self._gpu_select_options = options
+        wanted = -1 if self.focused_gpu is None else self.focused_gpu
+        if selector.value != wanted:
+            self._syncing_gpu_select = True
+            try:
+                selector.value = wanted
+            finally:
+                self._syncing_gpu_select = False
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "cycle_gpu" and len(self.snapshots) < 2:
@@ -679,6 +727,7 @@ class GpuTaskManager(App):
         self.render_dashboard()
         self.render_table(self.snap)
         self.render_inspector()
+        self._sync_gpu_selector()
 
     def _use_history(self, index: int) -> None:
         names = ("util", "clock", "bw", "vram", "temp", "power", "enc", "dec")
@@ -1394,8 +1443,7 @@ class GpuTaskManager(App):
     def action_cycle_gpu(self) -> None:
         if len(self.snapshots) < 2:
             return
-        selector = next(iter(self.query("#chart-mode")), None)
-        if isinstance(selector, Select) and (self.focused is selector or selector.expanded):
+        if self._gpu_selector_open():
             return
         if self.focused_gpu is None:
             nxt: int | None = 0
@@ -1406,9 +1454,16 @@ class GpuTaskManager(App):
         self.set_focused_gpu(nxt)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if self.is_running and event.select.id == "chart-mode" and isinstance(event.value, int):
+        if not self.is_running or not isinstance(event.value, int):
+            return
+        if event.select.id == "chart-mode":
             self.chart_idx = event.value
             self.render_charts()
+            return
+        if event.select.id == "gpu-mode" and not self._syncing_gpu_select:
+            nxt = None if event.value < 0 else event.value
+            if nxt != self.focused_gpu:
+                self.set_focused_gpu(nxt)
 
     def action_toggle_all(self) -> None:
         self.show_all = not self.show_all
