@@ -4198,6 +4198,45 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                             self.assertGreaterEqual(app.query_one("#procs").region.height, 4)
                             self.assertEqual([label for label, _ in gpu._options][1], f"GPU 0: {long_name}")
 
+    async def test_gpu_selector_hint_fits_the_control_row(self):
+        def named(name, index, util):
+            snap = snapshot()
+            snap.adapter = Adapter(index + 1, name, 0x10DE, 16 * GiB, 0, False)
+            snap.nv = NvDevice(index=index, name=name, util_gpu=util)
+            return snap
+
+        with patch.object(GpuTaskManager, "poll"):
+            for width in (60, 80, 120):
+                with self.subTest(width=width):
+                    app = GpuTaskManager()
+                    async with app.run_test(size=(width, 40)) as pilot:
+                        app.apply_all([named("First GPU", 0, 10), named("Second GPU", 1, 80)])
+                        await pilot.pause()
+                        hint = app.query_one("#chart-hint", Static)
+                        controls = app.query_one("#chart-controls")
+                        self.assertEqual(controls.region.height, 1)
+                        if hint.display:
+                            text = str(hint.content)
+                            self.assertTrue(text)
+                            self.assertEqual(hint.region.height, 1)
+                            self.assertGreaterEqual(hint.region.width, len(text))
+                            self.assertLessEqual(hint.region.right, width)
+                            screenshot = "".join(ET.fromstring(app.export_screenshot()).itertext()).replace("\xa0", " ")
+                            self.assertIn(text, screenshot)
+                        else:
+                            footer = "".join(ET.fromstring(app.export_screenshot()).itertext()).replace("\xa0", " ")
+                            self.assertIn("Chart", footer)
+                            self.assertIn("GPU", footer)
+
+            app = GpuTaskManager()
+            async with app.run_test(size=(80, 40)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                hint = app.query_one("#chart-hint", Static)
+                self.assertTrue(hint.display)
+                self.assertEqual(str(hint.content), "Click to choose · c cycles")
+                self.assertFalse(app.query_one("#gpu-mode", Select).display)
+
     async def test_gpu_selector_is_hidden_for_single_and_pinned_sessions(self):
         adapters = [Adapter(1, "first", 0x10DE, 16 * GiB, 0, False),
                     Adapter(2, "second", 0x10DE, 8 * GiB, 0, False)]

@@ -231,10 +231,14 @@ Keys: `↑/↓` select · `s` or click a column label to sort (click again to re
 
 All eight trend charts are visible by default. They stack in narrow terminals and
 share rows when there is room. Click the **Charts** dropdown to show all charts or
-one metric; `c` cycles the same choices. A blank sample means no reading; zero is
-drawn at the baseline. Percentage charts use 0–100%, temperature uses 0–120°C,
-and the power and clock scales are shown below the charts. In short terminals,
-scroll the dashboard or inspector without losing the process list.
+one metric; `c` cycles the same choices. On a multi-GPU session, the **GPU** dropdown
+beside Charts chooses All GPUs or one original slot; `g` cycles All GPUs, GPU 0, GPU 1,
+and back to All. The GPU dropdown is hidden for single-GPU and pinned `--gpu N` sessions.
+
+A blank sample means no reading; zero is drawn at the baseline. Percentage charts use
+0–100%, temperature uses 0–120°C, and the power and clock scales are shown below the
+charts. In short terminals, scroll the dashboard or inspector without losing the
+process list.
 """
 
 
@@ -446,6 +450,7 @@ class GpuTaskManager(App):
         self._set_columns(t, self.sorts[self.sort_idx][0])
         self.query_one("#device", Static).border_subtitle = f"v{__version__}"
         self._sync_gpu_selector()
+        self._update_chart_hint()
         t.focus()
         self.poll()
 
@@ -563,6 +568,21 @@ class GpuTaskManager(App):
                 selector.value = wanted
             finally:
                 self._syncing_gpu_select = False
+        self._update_chart_hint()
+
+    def _update_chart_hint(self) -> None:
+        hint = next(iter(self.query("#chart-hint")), None)
+        if hint is None:
+            return
+        if not self._session_multi():
+            hint.display = True
+            hint.update("Click to choose · c cycles")
+            return
+        if self.size.width < 100:
+            hint.display = False
+            return
+        hint.display = True
+        hint.update("Click to choose · c and g cycle")
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "cycle_gpu" and len(self.snapshots) < 2:
@@ -1075,6 +1095,8 @@ class GpuTaskManager(App):
         return grid, note
 
     def on_resize(self) -> None:
+        if self.is_mounted:
+            self._update_chart_hint()
         if self.is_mounted and self.snap is not None:
             self.call_after_refresh(self.render_dashboard)
             self.call_after_refresh(self.render_inspector)  # its bar is sized to the window too

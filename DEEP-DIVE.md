@@ -840,7 +840,7 @@ uv run --locked gputaskman --help
 | Up / Down | Select a process and inspect it |
 | `s` or click a column label | Sort by that column. `s` cycles through visible columns: VRAM, Shared, Paged, GPU%, 3D, Copy, Video, RAM and CPU% (unless `--no-system`), What's inside, GPU (multiple GPUs only), PID, Process, Kind, Runtime. The active header is underlined and scrolls into view. Click it again to reverse the order; unknowns stay last within each group. If the active GPU column disappears, sorting returns to VRAM |
 | `c` | Cycle all charts or a single metric (also available in the **Charts** dropdown) |
-| `g` | On a multi-GPU session, cycle the dashboard through All GPUs, GPU 0, GPU 1, and back to All. Histories keep recording for every GPU |
+| `g` | On a multi-GPU session, cycle the dashboard through All GPUs, GPU 0, GPU 1, and back to All. The **GPU** dropdown beside Charts makes the same choice. Histories keep recording for every GPU |
 | `a` | Switch between top and all collected processes |
 | `m` | Toggle full diagnostics / slim monitoring |
 | `p` | Pause / resume collection |
@@ -875,6 +875,8 @@ Chart series colors and the process-kind colors are explicit and do not follow t
 All eight history charts are shown by default: GPU, SM clock (GFX on AMD, GT on Intel), VRAM, memory activity,
 temperature, power, encoder, and decoder. They stack in narrow terminals and share rows as
 the window widens. Click the **Charts** dropdown to focus on one metric or return to **All charts**.
+On a multi-GPU session, the **GPU** dropdown beside Charts selects All GPUs or one original slot.
+It matches `g` and is hidden for single-GPU and pinned `--gpu N` sessions.
 A blank sample means no reading; zero is drawn at the baseline. Percentages use a 0–100%
 scale, temperature uses 0–120°C, and the power and clock scales are displayed below the charts.
 The dashboard and inspector scroll independently in short terminals so the process list stays usable.
@@ -884,9 +886,11 @@ Model/runtime discovery is throttled, so newly loaded models may take about 15 s
 
 On multi-GPU systems, the TUI stacks a header and trend charts for each GPU and adds a **GPU**
 column to the combined process list. A process using two GPUs has a separate row for each;
-selecting a row inspects its memory on that GPU. Press `g` to cycle All GPUs, GPU 0, GPU 1,
-and back to All, without restarting or dropping history.
-The GPU column keeps the session slot numbers. Single-GPU and `--gpu N` layouts are unchanged.
+selecting a row inspects its memory on that GPU. The **GPU** dropdown beside Charts selects
+All GPUs or one original slot. `g` cycles All GPUs, GPU 0, GPU 1, and back to All. Both
+change only the display, without restarting or dropping history.
+The GPU column keeps the session slot numbers. The dropdown is hidden for single-GPU and
+`--gpu N` sessions, whose layouts are unchanged.
 Memory totals and histories stay separate per device; model files and runtime buffer logs
 can span devices and do not prove per-device model placement. Discovery's 150 ms scan budget
 is divided across GPUs, though each GPU has its own counter and telemetry queries.
