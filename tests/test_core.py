@@ -3981,12 +3981,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 device = self.device_text(app)
                 charts = self.chart_text(app)
                 keys = row_keys(app)
-                self.assertIn("GPU 0", device)
+                self.assertIn("GPU 0\n", device)
                 self.assertIn("First GPU", device)
-                self.assertNotIn("GPU 1", device)
+                self.assertNotIn("GPU 1\n", device)
                 self.assertNotIn("Second GPU", device)
-                self.assertIn("GPU 0", charts)
-                self.assertNotIn("GPU 1", charts)
+                self.assertIn("GPU 0\n", charts)
+                self.assertNotIn("GPU 1\n", charts)
                 self.assertTrue({"0:42", "0:10", "~summary-0-0"} <= keys)
                 self.assertFalse({"1:42", "1:20", "~summary-1-0"} & keys)
                 await pilot.press("g")
@@ -3994,12 +3994,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 device = self.device_text(app)
                 charts = self.chart_text(app)
                 keys = row_keys(app)
-                self.assertIn("GPU 1", device)
+                self.assertIn("GPU 1\n", device)
                 self.assertIn("Second GPU", device)
-                self.assertNotIn("GPU 0", device)
+                self.assertNotIn("GPU 0\n", device)
                 self.assertNotIn("First GPU", device)
-                self.assertIn("GPU 1", charts)
-                self.assertNotIn("GPU 0", charts)
+                self.assertIn("GPU 1\n", charts)
+                self.assertNotIn("GPU 0\n", charts)
                 self.assertEqual(table.get_cell("1:42", "GPU").plain, "1")
                 self.assertTrue({"1:42", "1:20", "~summary-1-0"} <= keys)
                 self.assertFalse({"0:42", "0:10", "~summary-0-0"} & keys)
@@ -4015,8 +4015,8 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 app.apply_all([first, second])
                 await pilot.pause()
                 device = self.device_text(app)
-                self.assertIn("GPU 1", device)
-                self.assertNotIn("GPU 0", device)
+                self.assertIn("GPU 1\n", device)
+                self.assertNotIn("GPU 0\n", device)
                 self.assertEqual(app.selected_key, "1:42")
                 self.assertEqual(list(app._histories[0]["util"]), [10, 20])
                 self.assertEqual(list(app._histories[1]["util"]), [80, 90])
@@ -4025,15 +4025,275 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 device = self.device_text(app)
                 charts = self.chart_text(app)
                 keys = row_keys(app)
-                for name in ("GPU 0", "GPU 1", "First GPU", "Second GPU"):
+                for name in ("GPU 0\n", "GPU 1\n", "First GPU", "Second GPU"):
                     self.assertIn(name, device)
-                self.assertIn("GPU 0", charts)
-                self.assertIn("GPU 1", charts)
+                self.assertIn("GPU 0\n", charts)
+                self.assertIn("GPU 1\n", charts)
                 self.assertEqual(table.get_cell("0:42", "VRAM").plain, "2.00 GB")
                 self.assertEqual(table.get_cell("1:42", "VRAM").plain, "3.00 GB")
                 self.assertTrue({"0:42", "1:42", "0:10", "1:20"} <= keys)
                 self.assertEqual(list(app._histories[0]["util"]), [10, 20])
                 self.assertEqual(list(app._histories[1]["util"]), [80, 90])
+
+    async def test_gpu_filter_keeps_slot_identity_through_recovery_and_growth(self):
+        def row_keys(app):
+            return {str(key.value) for key in app.query_one("#procs").rows}
+
+        def named(name, index, util, pid):
+            snap = snapshot()
+            snap.adapter = Adapter(index + 1, name, 0x10DE, 16 * GiB, 0, False)
+            snap.nv = NvDevice(index=index, name=name, util_gpu=util)
+            snap.procs = [ProcRow(pid, f"p{pid}.exe", "compute", ProcGpu(dedicated=GiB),
+                                  ProcDetail(pid, f"p{pid}.exe"))]
+            return snap
+
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                first = named("Same GPU", 0, 10, 11)
+                second = named("Same GPU", 1, 80, 22)
+                app.apply_all([first, second])
+                await pilot.pause()
+                await pilot.press("g", "g")
+                await pilot.pause()
+                device = self.device_text(app)
+                self.assertIn("GPU 1\n", device)
+                self.assertNotIn("GPU 0\n", device)
+                self.assertIn("GPU 80%", device)
+                self.assertNotIn("GPU 10%", device)
+                self.assertEqual(app.query_one("#procs").get_cell("1:22", "GPU").plain, "1")
+                self.assertEqual(row_keys(app), {"1:22", "~summary-1-0"})
+
+                offline = Snapshot(
+                    taken=2, adapter=second.adapter, adapters=[], nv=None, driver="", cuda="",
+                    vram_total=16 * GiB, vram_used=None, shared_used=None, procs=[],
+                    counter_status="Adapter unavailable; waiting for Windows rediscovery.")
+                app.apply_all([first, offline])
+                await pilot.pause()
+                device = self.device_text(app)
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertIn("GPU 1\n", device)
+                self.assertNotIn("GPU 0\n", device)
+                self.assertIn("Adapter unavailable; waiting for Windows rediscovery.", device)
+                self.assertTrue(str(app.query_one("#device", Static).border_subtitle).startswith("GPU 1"))
+
+                app.apply_all([first])
+                await pilot.pause()
+                self.assertIsNone(app.focused_gpu)
+                self.assertNotIn("GPU", app.query_one("#procs").columns)
+                self.assertIn("Same GPU", self.device_text(app))
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertIsNone(app.focused_gpu)
+
+                third = named("Same GPU", 2, 40, 33)
+                app.apply_all([first, second, third])
+                await pilot.pause()
+                app.set_focused_gpu(1)
+                await pilot.pause()
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertIn("GPU 1\n", self.device_text(app))
+                self.assertNotIn("GPU 2\n", self.device_text(app))
+                self.assertEqual(app.query_one("#procs").get_cell("1:22", "GPU").plain, "1")
+                fourth = named("Same GPU", 3, 15, 44)
+                app.apply_all([first, second, third, fourth])
+                await pilot.pause()
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertIn("GPU 1\n", self.device_text(app))
+                self.assertNotIn("GPU 0\n", self.device_text(app))
+                self.assertNotIn("GPU 3\n", self.device_text(app))
+                self.assertEqual(row_keys(app), {"1:22", "~summary-1-0"})
+                self.assertIn("GPU", app.query_one("#procs").columns)
+
+    async def test_gpu_filter_hides_wsl_linux_rows_without_claiming_a_device(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 42)) as pilot:
+                first, second = snapshot(), snapshot()
+                for snap in (first, second):
+                    snap.backend = "wsl"
+                    for row in snap.procs:
+                        row.gpu = ProcGpu(attributed=False)
+                app.apply_all([first, second])
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertEqual(table.row_count, 2)
+                self.assertEqual(table.get_cell("0:10", "GPU").plain, "?")
+                await pilot.press("g")
+                await pilot.pause()
+                keys = {str(key.value) for key in table.rows}
+                self.assertNotIn("0:10", keys)
+                self.assertNotIn("0:20", keys)
+                self.assertIn("Linux rows with unknown GPU hidden", str(table.border_subtitle))
+                self.assertIn("GPU 0", str(table.border_subtitle))
+                await pilot.press("g", "g")
+                await pilot.pause()
+                self.assertEqual(table.row_count, 2)
+                self.assertEqual(table.get_cell("0:10", "GPU").plain, "?")
+                self.assertNotIn("Linux rows with unknown GPU hidden", str(table.border_subtitle))
+
+    async def test_gpu_filter_preserves_selection_rules_pause_sort_and_charts(self):
+        def tiny(pid, name):
+            return ProcRow(pid, name, "compute", ProcGpu(dedicated=1), ProcDetail(pid, name))
+
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 48)) as pilot:
+                first, second = snapshot(), snapshot()
+                first.adapter = Adapter(1, "First GPU", 0x10DE, 16 * GiB, 0, False)
+                second.adapter = Adapter(2, "Second GPU", 0x10DE, 16 * GiB, 0, False)
+                first.nv = NvDevice(index=0, name="First GPU", util_gpu=10)
+                second.nv = NvDevice(index=1, name="Second GPU", util_gpu=80)
+                first.vram_used = 6 * GiB
+                second.vram_used = 8 * GiB
+                first.procs = [
+                    ProcRow(42, "shared.exe", "compute", ProcGpu(dedicated=2 * GiB),
+                            ProcDetail(42, "shared.exe")),
+                    ProcRow(10, "only0.exe", "compute", ProcGpu(dedicated=GiB),
+                            ProcDetail(10, "only0.exe")),
+                ]
+                second.procs = [
+                    ProcRow(42, "shared.exe", "compute", ProcGpu(dedicated=3 * GiB),
+                            ProcDetail(42, "shared.exe")),
+                    ProcRow(20, "only1.exe", "compute", ProcGpu(dedicated=GiB),
+                            ProcDetail(20, "only1.exe")),
+                ]
+                app.apply_all([first, second])
+                await pilot.pause()
+                table = app.query_one("#procs")
+                table.move_cursor(row=table.get_row_index("0:10"))
+                await pilot.pause()
+                self.assertEqual(app.selected_key, "0:10")
+                await pilot.press("s", "c", "a", "m", "p")
+                await pilot.pause()
+                sort_idx, chart_idx = app.sort_idx, app.chart_idx
+                self.assertTrue(app.paused and app.show_all and app.monitoring)
+                history = {index: len(app._histories[index]["util"]) for index in app._histories}
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertEqual(app.focused_gpu, 0)
+                self.assertEqual(app.selected_key, "0:10")
+                self.assertEqual(app.sort_idx, sort_idx)
+                self.assertEqual(app.chart_idx, chart_idx)
+                self.assertTrue(app.paused and app.show_all and app.monitoring)
+                self.assertEqual({index: len(app._histories[index]["util"]) for index in app._histories}, history)
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertEqual(app.focused_gpu, 1)
+                self.assertNotEqual(app.selected_key, "1:10")
+                self.assertTrue(app.selected_key is None or app.selected_key.startswith("1:"))
+                self.assertIn("GPU 1\n", self.device_text(app))
+                self.assertIn("GPU 1\n", self.chart_text(app))
+                self.assertNotIn("GPU 0\n", self.chart_text(app))
+                keys = {str(key.value) for key in table.rows}
+                self.assertTrue(all(key.startswith("1:") or key.startswith("~summary-1-") for key in keys))
+                table.move_cursor(row=table.get_row_index("1:42"))
+                await pilot.pause()
+                self.assertEqual(app.selected_key, "1:42")
+                self.assertIn("GPU 1", str(app.query_one("#inspector").border_title))
+                inspector = app.query_one("#inspector", Static).content.renderables[0].plain
+                self.assertIn("3.00 GB", inspector)
+                self.assertNotIn("2.00 GB", inspector)
+                app.on_data_table_row_highlighted(SimpleNamespace(row_key=SimpleNamespace(value="0:42")))
+                await pilot.pause()
+                self.assertEqual(app.selected_key, "1:42")
+                self.assertEqual({index: len(app._histories[index]["util"]) for index in app._histories}, history)
+
+                empty = snapshot()
+                empty.adapter = first.adapter
+                empty.nv = first.nv
+                empty.procs = [tiny(50, "tiny0.exe")]
+                empty.vram_used = GiB
+                other = snapshot()
+                other.adapter = second.adapter
+                other.nv = second.nv
+                other.procs = [tiny(51, "tiny1.exe")]
+                other.vram_used = GiB
+                app.show_all = False
+                app.apply_all([empty, other])
+                await pilot.pause()
+                app.set_focused_gpu(0)
+                await pilot.pause()
+                process_keys = [str(key.value) for key in table.rows if not str(key.value).startswith("~")]
+                self.assertEqual(process_keys, [])
+                self.assertTrue(app.selected_key is None or app.selected_key.startswith("~summary-0-"))
+                self.assertIn("Select a process", str(app.query_one("#inspector", Static).content))
+                self.assertIn("~summary-0-0", {str(key.value) for key in table.rows})
+
+                app.query_one("#chart-mode", Select).focus()
+                await pilot.pause()
+                focused = app.focused_gpu
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertEqual(app.focused_gpu, focused)
+
+    async def test_gpu_filter_leaves_sampling_and_single_device_layouts_alone(self):
+        adapters = [Adapter(1, "first", 0x10DE, 16 * GiB, 0, False),
+                    Adapter(2, "second", 0x10DE, 8 * GiB, 0, False)]
+        with patch("gputaskman.app.enumerate_adapters", return_value=adapters[:1]), \
+                patch("gputaskman.app.Collector") as factory:
+            factory.SCAN_BUDGET = 0.15
+            factory.return_value.sample.side_effect = snapshot
+            closed = threading.Event()
+            factory.return_value.close.side_effect = closed.set
+            app = GpuTaskManager(interval=0.05)
+            async with app.run_test(size=(140, 42)) as pilot:
+                await self.wait_for_snapshots(app, pilot, 1)
+                self.assertIsNone(app.check_action("cycle_gpu", ()))
+                self.assertNotIn("GPU", app.query_one("#procs").columns)
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertIsNone(app.focused_gpu)
+                self.assertNotIn("GPU 0\n", self.device_text(app))
+            self.assertTrue(await asyncio.to_thread(closed.wait, 10))
+
+        with patch("gputaskman.app.enumerate_adapters", return_value=adapters), \
+                patch("gputaskman.app.Collector") as factory:
+            factory.SCAN_BUDGET = 0.15
+            factory.return_value.sample.side_effect = snapshot
+            closed = threading.Event()
+            factory.return_value.close.side_effect = closed.set
+            app = GpuTaskManager(gpu_index=1, interval=0.05)
+            async with app.run_test(size=(140, 42)) as pilot:
+                await self.wait_for_snapshots(app, pilot, 1)
+                self.assertEqual(factory.call_args.args, (1,))
+                self.assertIsNone(app.check_action("cycle_gpu", ()))
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertIsNone(app.focused_gpu)
+                self.assertNotIn("GPU", app.query_one("#procs").columns)
+            self.assertTrue(await asyncio.to_thread(closed.wait, 10))
+
+        with patch("gputaskman.app.enumerate_adapters", return_value=adapters), \
+                patch("gputaskman.app.Collector") as factory:
+            factory.SCAN_BUDGET = 0.15
+            collectors = [Mock(), Mock()]
+            closed = [threading.Event(), threading.Event()]
+            for collector, event in zip(collectors, closed):
+                collector.sample.side_effect = snapshot
+                collector.close.side_effect = event.set
+            factory.side_effect = collectors
+            app = GpuTaskManager(interval=0.05)
+            async with app.run_test(size=(140, 48)) as pilot:
+                await self.wait_for_snapshots(app, pilot, 2)
+                self.assertTrue(app.check_action("cycle_gpu", ()))
+                await pilot.press("p")
+                await pilot.pause()
+                samples = [collector.sample.call_count for collector in collectors]
+                history = {index: len(app._histories[index]["util"]) for index in app._histories}
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertEqual(app.focused_gpu, 0)
+                self.assertEqual([collector.sample.call_count for collector in collectors], samples)
+                self.assertEqual({index: len(app._histories[index]["util"]) for index in app._histories}, history)
+                self.assertEqual(factory.call_count, 2)
+                self.assertIn("GPU", app.query_one("#procs").columns)
+                self.assertEqual(app.query_one("#procs").get_cell(
+                    next(key for key in (str(row.value) for row in app.query_one("#procs").rows)
+                         if key.startswith("0:") and ":" in key), "GPU").plain, "0")
+            for collector, event in zip(collectors, closed):
+                self.assertTrue(await asyncio.to_thread(event.wait, 10))
+                collector.close.assert_called_once()
 
     async def test_poll_collects_all_adapters_and_closes_each_collector(self):
         adapters = [Adapter(1, "first", 0x10DE, 16 * GiB, 0, False),

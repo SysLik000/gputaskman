@@ -840,6 +840,7 @@ uv run --locked gputaskman --help
 | Up / Down | Select a process and inspect it |
 | `s` or click a column label | Sort by that column. `s` cycles through visible columns: VRAM, Shared, Paged, GPU%, 3D, Copy, Video, RAM and CPU% (unless `--no-system`), What's inside, GPU (multiple GPUs only), PID, Process, Kind, Runtime. The active header is underlined and scrolls into view. Click it again to reverse the order; unknowns stay last within each group. If the active GPU column disappears, sorting returns to VRAM |
 | `c` | Cycle all charts or a single metric (also available in the **Charts** dropdown) |
+| `g` | On a multi-GPU session, cycle the dashboard through All GPUs, GPU 0, GPU 1, and back to All. Histories keep recording for every GPU |
 | `a` | Switch between top and all collected processes |
 | `m` | Toggle full diagnostics / slim monitoring |
 | `p` | Pause / resume collection |
@@ -883,7 +884,9 @@ Model/runtime discovery is throttled, so newly loaded models may take about 15 s
 
 On multi-GPU systems, the TUI stacks a header and trend charts for each GPU and adds a **GPU**
 column to the combined process list. A process using two GPUs has a separate row for each;
-selecting a row inspects its memory on that GPU. Single-GPU layouts are unchanged.
+selecting a row inspects its memory on that GPU. Press `g` to focus the live dashboard on one
+original GPU slot, then again to return to All GPUs, without restarting or dropping history.
+The GPU column keeps the session slot numbers. Single-GPU and `--gpu N` layouts are unchanged.
 Memory totals and histories stay separate per device; model files and runtime buffer logs
 can span devices and do not prove per-device model placement. Discovery's 150 ms scan budget
 is divided across GPUs, though each GPU has its own counter and telemetry queries.
