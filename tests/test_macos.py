@@ -539,13 +539,26 @@ class CountersTests(unittest.TestCase):
     def test_malformed_gpu_time_is_unknown_and_restarts_the_baseline(self):
         c, _ = self.counters({}, {1: ME})
         self.sample(c, accel(), [client(1, "a", 5 * 10**9, cid=7)], now=1.0)
-        for bad in (None, "bad", float("nan")):
+        for bad in (None, "bad", float("nan"), 10**400, 1 << 64):
             procs, _ = self.sample(c, accel(), [client(1, "a", bad, cid=7)], now=2.0)
             self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)  # unknown, not a measured 0%
         procs, _ = self.sample(c, accel(), [client(1, "a", 20 * 10**9, cid=7)], now=3.0)
         self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)  # fresh baseline, no lifetime spike
         procs, _ = self.sample(c, accel(), [client(1, "a", 20 * 10**9, cid=7)], now=4.0)
         self.assertEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 0.0)
+
+    def test_oversized_sum_and_non_dict_app_usage_are_unknown(self):
+        half = 1 << 63
+        for usage in (
+            ["corrupt"],
+            [{"accumulatedGPUTime": 100}, "corrupt"],
+            [{"accumulatedGPUTime": half}, {"accumulatedGPUTime": half}],
+        ):
+            with self.subTest(usage=usage):
+                parsed = macos.parse_clients([
+                    {"IOUserClientCreator": "pid 1, app", "IORegistryEntryID": 7, "AppUsage": usage}
+                ])
+                self.assertEqual(parsed, {1: {7: None}})
 
     def test_missing_gpu_time_restarts_the_client_baseline(self):
         missing = object()
