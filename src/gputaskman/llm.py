@@ -754,7 +754,7 @@ class ServerProber:
     @staticmethod
     def _identity(port: int | str, key: str | None, kind: str | None, origin: object) -> tuple:
         # Never retain the key itself; authenticated own-port results cannot satisfy a parent probe.
-        return port, kind, origin, hashlib.sha256(key.encode()).digest() if key else None
+        return port, kind, origin, hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest() if key else None
 
     def get(self, ports: list[int | str], key: str | None = None, *, kind: str | None = None,
             origin: object = "process", sleep_idle: bool = False) -> ServerInfo | None:
@@ -1333,7 +1333,12 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
         if hit:
             hit.add_source("api")
         elif os.path.isfile(path):  # loaded without mmap or via the router: API-only evidence
-            files.insert(0, make_model(path, os.path.getsize(path), None, is_gguf(path), "api"))
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = None
+            if size is not None:
+                files.insert(0, make_model(path, size, None, is_gguf(path), "api"))
     for front in (s for s in (server, host) if s and s.kind == "ollama"):
         for f in files:
             if not f.has_model_evidence:
