@@ -1489,7 +1489,7 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
             v.kv_per_token = kv_bytes
     v.n_ctx = v.flags.get("ctx") or (server.n_ctx if server and server.kind == "llama-server" else None)
     if main:
-        for om in matched or (server.models if server and server.kind == "ollama" else []):
+        for om in matched:
             if om.get("ctx"):
                 v.n_ctx = v.n_ctx or om["ctx"]
     primaries = [g for g in v.models if g.kind not in SIDE_KINDS]
