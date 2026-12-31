@@ -25,6 +25,7 @@ from .pdh import (
     ENGINE_UNAVAILABLE_REASON, _ADAPTER_RE, _ENGINE_RE, _PROC_RE, AdapterGpu, ProcGpu,
     _MemorySums, _norm_engine, luid_key, valid_engine_counter,
 )
+from .webview import ProcessLink
 
 _POWERSHELL_FALLBACK = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
@@ -40,6 +41,47 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+public static class GtmProc {
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicInformation {
+        public int exit_status;
+        public IntPtr peb;
+        public IntPtr affinity;
+        public int priority;
+        public UIntPtr pid;
+        public UIntPtr parent;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessTimes(IntPtr handle, out long created, out long exited, out long system, out long user);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool QueryFullProcessImageNameW(IntPtr handle, int flags, StringBuilder path, ref int size);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr handle, int kind, ref BasicInformation info, int size, IntPtr needed);
+    public static object[] Read(int pid) {
+        IntPtr handle = OpenProcess(0x1000, false, pid);
+        if (handle == IntPtr.Zero) return null;
+        try {
+            BasicInformation info = new BasicInformation();
+            if (NtQueryInformationProcess(handle, 0, ref info, Marshal.SizeOf(info), IntPtr.Zero) < 0) return null;
+            if (info.exit_status != 0x103 || info.pid.ToUInt64() != (ulong)pid) return null;
+            long created, exited, system, user;
+            if (!GetProcessTimes(handle, out created, out exited, out system, out user)) return null;
+            int size = 32768;
+            StringBuilder path = new StringBuilder(size);
+            if (!QueryFullProcessImageNameW(handle, 0, path, ref size) || size <= 0) return null;
+            path.Length = size;
+            string image = path.ToString();
+            int slash = Math.Max(image.LastIndexOf('\\'), image.LastIndexOf('/'));
+            string name = slash >= 0 ? image.Substring(slash + 1) : image;
+            double started = (created - 116444736000000000L) / 10000000.0;
+            return new object[] { name, started, (long)info.parent.ToUInt64() };
+        } finally { CloseHandle(handle); }
+    }
+}
 public static class GtmPdh {
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
     static extern uint PdhOpenQueryW(string source, IntPtr user, out IntPtr query);
@@ -102,8 +144,15 @@ while ($true) {
   Start-Sleep -Milliseconds 1000
   $s = [GtmPdh]::Sample()
   $names = @{}
-  foreach ($p in [System.Diagnostics.Process]::GetProcesses()) { $names[[string]$p.Id] = $p.ProcessName }
-  [Console]::Out.WriteLine('{"s":' + $s + ',"n":' + ($names | ConvertTo-Json -Compress) + '}')
+  $links = @{}
+  foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+    $names[[string]$p.Id] = $p.ProcessName
+    $link = [GtmProc]::Read([int]$p.Id)
+    if ($link) { $links[[string]$p.Id] = $link }
+  }
+  $n = if ($names.Count) { $names | ConvertTo-Json -Compress } else { '{}' }
+  $pjson = if ($links.Count) { $links | ConvertTo-Json -Compress } else { '{}' }
+  [Console]::Out.WriteLine('{"s":' + $s + ',"n":' + $n + ',"p":' + $pjson + '}')
   [Console]::Out.Flush()
 }
 """
@@ -137,6 +186,7 @@ class HostSample:
     procs: dict[int, dict[int, ProcGpu]] = field(default_factory=dict)  # {host luid: {host pid: ProcGpu}}
     adapters: dict[int, AdapterGpu] = field(default_factory=dict)  # {host luid: AdapterGpu}
     names: dict[int, str] = field(default_factory=dict)  # {host pid: process name without .exe}
+    links: dict[int, ProcessLink] = field(default_factory=dict)
     # {host luid: {host pid: [Local Usage per instance]}}. vmwp.exe has one instance per guest GPU context
     # (roughly one per Linux process using the GPU), all with the same name: sizes without owners.
     # None marks an invalid Local Usage instance. An absent PID has no contexts on this adapter.
@@ -209,6 +259,22 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
             sample.names[int(pid)] = str(name)
         except ValueError:
             continue
+    links = data.get("p")
+    for pid, link in (links.items() if isinstance(links, dict) else ()):
+        try:
+            name, created, parent = link
+        except (TypeError, ValueError):
+            continue
+        if isinstance(created, bool) or isinstance(parent, bool) or isinstance(pid, bool):
+            continue
+        try:
+            created, parent, key = float(created), int(parent), int(pid)
+        except (TypeError, ValueError):
+            continue
+        if (not isinstance(name, str) or not name or not math.isfinite(created) or created <= 0
+                or parent < 0 or key <= 0):
+            continue
+        sample.links[key] = ProcessLink(name, created, parent)
     sample.procs, sample.adapters = dict(procs), dict(adapters)
     sample.contexts = {
         luid: {pid: values if "dedicated" in procs[luid][pid].available else None for pid, values in per.items()}

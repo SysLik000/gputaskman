@@ -1137,6 +1137,9 @@ class GpuTaskManager(App):
             if not r.llm:
                 hint.append(" " + explain(r), style="grey70")
             out.append(hint)
+        if r.chromium_ancestry is not None:
+            for line in r.chromium_ancestry.lines("W:" if r.host else ""):
+                out.append(Text(line))
         if line := numa_line(s, r):
             out.append(Text(line))
             out.append(Text(numa_note(s), style="grey62"))

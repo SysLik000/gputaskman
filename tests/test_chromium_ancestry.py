@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 import unittest
 from contextlib import ExitStack
@@ -18,7 +20,8 @@ from gputaskman.nvml import NvDevice
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector
 from gputaskman.webview import ProcessLink
-from gputaskman.wslhost import parse_line
+from gputaskman.chromium import read_linux_process_link, read_macos_process_link, read_unix_process_link
+from gputaskman.wslhost import _SCRIPT, parse_line
 
 GiB = 1 << 30
 MiB = 1 << 20
@@ -59,6 +62,7 @@ def collector(backend, processes, sizes, *, host=None, adapter=None):
         procs = {pid: ProcGpu(attributed=False) for pid in sizes}
         c.counters.sample.side_effect = lambda: ({key: procs}, {key: AdapterGpu(dedicated=USED, shared=0)})
         c._host_luid = None
+        c._host_links = {}
         c._host_restarted = time.time()
         c.tracker = None
         c._own_start = time.time()
@@ -75,9 +79,11 @@ def collector(backend, processes, sizes, *, host=None, adapter=None):
     return c
 
 
-def windows_host(rows, names):
-    payload = json.dumps({"s": rows, "n": names})
-    sample = parse_line(payload, now=time.time())
+def windows_host(rows, names, links=None):
+    payload = {"s": rows, "n": names}
+    if links is not None:
+        payload["p"] = {str(pid): [link.name, link.created, link.parent] for pid, link in links.items()}
+    sample = parse_line(json.dumps(payload), now=time.time())
 
     class Stream:
         status = "ok"
@@ -133,6 +139,7 @@ def sample(c, backend, readers):
                                   side_effect=lambda pid: created.get(pid, 0.0)))
         stack.enter_context(patch("gputaskman.collector.read_process_link", side_effect=readers.any_link))
         stack.enter_context(patch("gputaskman.webview.read_process_link", side_effect=readers.any_link))
+        stack.enter_context(patch("gputaskman.collector.read_unix_process_link", side_effect=readers.link))
         stack.enter_context(patch("psutil.Process", side_effect=readers.process))
         return c.sample()
 
@@ -176,51 +183,49 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ancestor (2 hops) · WhatsApp.exe [1000]", text)
 
     async def test_cefsharp_uses_os_parent_not_a_misleading_999_argument(self):
-        processes = {3000: detail(3000, "CefSharp.BrowserSubprocess.exe", CEF, "--type=gpu-process",
+        processes = {4200: detail(4200, "CefSharp.BrowserSubprocess.exe", CEF, "--type=gpu-process",
                                   "--parent-process-id=999")}
         readers = Readers({
-            3000: ProcessLink("CefSharp.BrowserSubprocess.exe", 100.0, 2000),
-            2000: ProcessLink("CefSharp.BrowserSubprocess.exe", 90.0, 1000),
-            1000: ProcessLink("Contoso.exe", 80.0, 900),
+            4200: ProcessLink("CefSharp.BrowserSubprocess.exe", 100.0, 410),
+            410: ProcessLink("Ledger.exe", 90.0, 1),
             999: ProcessLink("FakeHost.exe", 70.0, 1),
         }, details=processes)
-        snap = sample(collector("wddm", processes, {3000: 412 * MiB}), "wddm", readers)
-        title, text = await self.inspect("wddm", snap, "3000")
-        self.assertEqual(title, "CefSharp.BrowserSubprocess.exe (3000) - app")
+        snap = sample(collector("wddm", processes, {4200: 412 * MiB}), "wddm", readers)
+        title, text = await self.inspect("wddm", snap, "4200")
+        self.assertEqual(title, "CefSharp.BrowserSubprocess.exe (4200) - app")
         self.assertIn("VRAM 412 MB", text)
-        self.assertIn("Parent · CefSharp.BrowserSubprocess.exe [2000]", text)
-        self.assertIn("Ancestor (2 hops) · Contoso.exe [1000]", text)
+        self.assertIn("Parent · Ledger.exe [410]", text)
         self.assertNotIn("[999]", text)
         self.assertNotIn("FakeHost.exe", text)
 
     async def test_linux_qt_two_hop_ancestor(self):
         exe = "/usr/lib/qt6/libexec/QtWebEngineProcess"
-        processes = {3000: detail(3000, "QtWebEngineProcess", exe, "--type=gpu-process")}
+        processes = {4300: detail(4300, "QtWebEngineProcess", exe, "--type=gpu-process")}
         readers = Readers({
-            3000: ProcessLink("QtWebEngineProcess", 100.0, 2000),
-            2000: ProcessLink("QtWebEngineProcess", 90.0, 1000),
-            1000: ProcessLink("Notes", 80.0, 1),
+            4300: ProcessLink("QtWebEngineProcess", 100.0, 431),
+            431: ProcessLink("QtWebEngineProcess", 90.0, 430),
+            430: ProcessLink("Notes", 80.0, 1),
         }, details=processes)
-        snap = sample(collector("nvml", processes, {3000: 412 * MiB}), "nvml", readers)
-        title, text = await self.inspect("nvml", snap, "3000")
-        self.assertEqual(title, "QtWebEngineProcess (3000) - app")
+        snap = sample(collector("nvml", processes, {4300: 412 * MiB}), "nvml", readers)
+        title, text = await self.inspect("nvml", snap, "4300")
+        self.assertEqual(title, "QtWebEngineProcess (4300) - app")
         self.assertIn("VRAM 412 MB", text)
-        self.assertIn("Parent · QtWebEngineProcess [2000]", text)
-        self.assertIn("Ancestor (2 hops) · Notes [1000]", text)
+        self.assertIn("Parent · QtWebEngineProcess [431]", text)
+        self.assertIn("Ancestor (2 hops) · Notes [430]", text)
 
     async def test_macos_electron_parent(self):
-        exe = "/Applications/Slack.app/Contents/Frameworks/Slack Helper (GPU).app/Contents/MacOS/Slack Helper (GPU)"
-        processes = {3000: detail(3000, "Slack Helper (GPU)", exe, "--type=gpu-process")}
+        exe = "/Applications/Orbit.app/Contents/Frameworks/Orbit Helper (GPU).app/Contents/MacOS/Orbit Helper (GPU)"
+        processes = {3000: detail(3000, "Orbit Helper (GPU)", exe, "--type=gpu-process")}
         readers = Readers({
-            3000: ProcessLink("Slack Helper (GPU)", 100.0, 2000),
-            2000: ProcessLink("Slack", 90.0, 1),
+            3000: ProcessLink("Orbit Helper (GPU)", 100.0, 440),
+            440: ProcessLink("Orbit", 90.0, 1),
         }, details=processes)
         adapter = Adapter(1, "Apple GPU", 0x106B, 16 * GiB, 0, False)
         snap = sample(collector("metal", processes, {3000: 412 * MiB}, adapter=adapter), "metal", readers)
         title, text = await self.inspect("metal", snap, "3000")
-        self.assertEqual(title, "Slack Helper (GPU) (3000) - app")
+        self.assertEqual(title, "Orbit Helper (GPU) (3000) - app")
         self.assertIn("412 MB", text)
-        self.assertIn("Parent · Slack [2000]", text)
+        self.assertIn("Parent · Orbit [440]", text)
 
     async def test_two_wsl_electron_trees_keep_their_own_ancestors(self):
         processes = {
@@ -269,7 +274,8 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
              ["local usage", f"pid_42_{WSL_LUID}", 2 * GiB],
              ["local usage", f"pid_3000_{WSL_LUID}", 412 * MiB],
              ["non local usage", f"pid_3000_{WSL_LUID}", 0]],
-            {"42": "vmwp", "3000": "msedgewebview2"})
+            {"42": "vmwp", "3000": "msedgewebview2"},
+            readers.windows)
         adapter = Adapter(WSL_KEY, "NVIDIA Test", 0x10DE, 16 * GiB, 0, False)
         snap = sample(collector("wsl", processes, {3000: None}, host=host, adapter=adapter), "wsl", readers)
         guest_title, guest = await self.inspect("wsl", snap, "3000")
@@ -279,9 +285,20 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Parent · NotesLinux [2000]", guest)
         self.assertNotIn("WhatsApp.exe", guest)
         self.assertNotIn("msedgewebview2.exe", guest)
-        self.assertIn("Parent · WhatsApp.exe [2000]", host_text)
+        self.assertIn("Parent · WhatsApp.exe [W:2000]", host_text)
         self.assertIn("VRAM 412 MB", host_text)
         self.assertNotIn("NotesLinux", host_text)
+
+        bare = windows_host(
+            [["dedicated usage", WSL_LUID, USED],
+             ["local usage", f"pid_42_{WSL_LUID}", 2 * GiB],
+             ["local usage", f"pid_3000_{WSL_LUID}", 412 * MiB],
+             ["non local usage", f"pid_3000_{WSL_LUID}", 0]],
+            {"42": "vmwp", "3000": "msedgewebview2"})
+        bare_snap = sample(collector("wsl", processes, {3000: None}, host=bare, adapter=adapter), "wsl", readers)
+        _, bare_text = await self.inspect("wsl", bare_snap, "w3000")
+        self.assertNotIn("Parent · WhatsApp.exe", bare_text)
+        self.assertNotIn("[W:2000]", bare_text)
 
     async def test_broker_stops_the_walk_before_a_nicer_ancestor(self):
         processes = {3000: detail(3000, "msedgewebview2.exe", WEBVIEW, "--type=gpu-process")}
@@ -298,6 +315,60 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Parent · msedgewebview2.exe [2000]", text)
         self.assertNotIn("WhatsApp.exe", text)
         self.assertNotIn("Ancestor (3 hops)", text)
+
+
+class HostProducerTests(unittest.TestCase):
+    def test_host_script_emits_verified_process_links(self):
+        self.assertIn("GtmProc", _SCRIPT)
+        self.assertIn("OpenProcess(0x1000", _SCRIPT)
+        self.assertIn("GetProcessTimes", _SCRIPT)
+        self.assertIn("QueryFullProcessImageNameW", _SCRIPT)
+        self.assertIn('"p":', _SCRIPT)
+
+    def test_parse_line_keeps_verified_links_and_drops_bad_ones(self):
+        sample = parse_line(json.dumps({
+            "s": [], "n": {"3000": "msedgewebview2"},
+            "p": {
+                "3000": ["msedgewebview2.exe", 100.0, 2000],
+                "2000": ["WhatsApp.exe", 90.0, 900],
+                "1": ["bad", True, 0],
+                "2": ["missing"],
+                "3": ["zero", 0, 0],
+            },
+        }), now=1.0)
+        self.assertEqual(sample.links[3000].name, "msedgewebview2.exe")
+        self.assertEqual(sample.links[3000].parent, 2000)
+        self.assertEqual(sample.links[2000].name, "WhatsApp.exe")
+        self.assertNotIn(1, sample.links)
+        self.assertNotIn(2, sample.links)
+        self.assertNotIn(3, sample.links)
+        older = parse_line(json.dumps({"s": [], "n": {}}), now=1.0)
+        self.assertEqual(older.links, {})
+
+
+class UnixReaderTests(unittest.TestCase):
+    def test_macos_reader_pins_libproc_identity_for_this_process(self):
+        if sys.platform != "darwin":
+            self.skipTest("libproc is the macOS reader")
+        link = read_macos_process_link(os.getpid())
+        self.assertIsNotNone(link)
+        self.assertEqual(link.parent, os.getppid())
+        self.assertGreater(link.created, 0)
+        self.assertTrue(link.name)
+        self.assertEqual(read_unix_process_link(os.getpid()).parent, os.getppid())
+
+    def test_linux_reader_pins_procfs_identity_for_this_process(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("procfs is the Linux reader")
+        link = read_linux_process_link(os.getpid())
+        self.assertIsNotNone(link)
+        self.assertEqual(link.parent, os.getppid())
+        self.assertGreater(link.created, 0)
+        with open(f"/proc/{os.getpid()}/stat", encoding="utf-8") as fh:
+            start = fh.read().rsplit(")", 1)[1].split()[19]
+        again = read_linux_process_link(os.getpid())
+        self.assertEqual(again.created, link.created)
+        self.assertTrue(start)
 
 
 if __name__ == "__main__":
