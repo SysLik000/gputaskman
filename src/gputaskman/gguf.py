@@ -118,11 +118,11 @@ class GgufInfo:
 
     @property
     def ctx_train(self) -> int | None:
-        return self.meta("context_length")
+        return _pos_int(self.meta("context_length"))
 
     @property
     def sliding_window(self) -> int | None:
-        return self.meta("attention.sliding_window")
+        return _pos_int(self.meta("attention.sliding_window"))
 
     @property
     def recurrent_layers(self) -> list[bool] | None:
