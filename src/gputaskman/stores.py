@@ -84,12 +84,20 @@ def lmstudio_dirs() -> list[str]:
     return dirs
 
 
+def _root_dir(prefix: str) -> str:
+    if not prefix:
+        return os.sep
+    if len(prefix) == 2 and prefix[1] == ":" and prefix[0].isalpha():
+        return prefix + os.sep
+    return prefix
+
+
 def hf_weight_name(path: str) -> str | None:
     """'org/repo' when a snapshot symlink names this blob model.safetensors. The blob is not opened."""
     m = _HF_BLOB.match(path)
     if not m:
         return None
-    repo_dir = os.path.join(m[1] or os.sep, f"models--{m[2]}--{m[3]}")
+    repo_dir = os.path.join(_root_dir(m[1]), f"models--{m[2]}--{m[3]}")
     return _hf_weight_blobs(repo_dir, f"{m[2]}/{m[3]}").get(m[4])
 
 
@@ -141,7 +149,7 @@ def store_name(path: str, lmstudio: list[str] | None = None) -> str | None:
     """'qwen3:14b' (Ollama), 'org/repo' (Hugging Face cache) or 'publisher/repo' (LM Studio)."""
     m = _OLLAMA_BLOB.match(path)
     if m:
-        names = ollama_names(m[1] or os.sep).get(m[2].lower())
+        names = ollama_names(_root_dir(m[1])).get(m[2].lower())
         return ", ".join(sorted(set(names))) if names else None
     m = _HF_REPO.search(path)
     if m:

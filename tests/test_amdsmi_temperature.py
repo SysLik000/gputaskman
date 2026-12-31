@@ -81,6 +81,26 @@ class EdgeTemperatureSentinelTests(unittest.TestCase):
                         driver="", cuda="", vram_total=8 * GiB, vram_used=None, shared_used=None)
         self.assertIsNone(to_dict(snap)["device"]["temp"])
 
+    def test_oversized_int_and_unsigned_sentinels_are_rejected(self):
+        from types import SimpleNamespace
+        from gputaskman import amdsmi
+
+        self.assertIsNone(amdsmi._number(10**400))
+
+        for bad in ((1 << 32) - 1, (1 << 64) - 1, 10**400):
+            with self.subTest(temp=bad):
+                api = api_with_temp(lambda h, sensor, m, bad=bad: bad if m == 1 else 90)
+                provider = AmdSmi(amd_adapter(), [amd_adapter()], api)
+                self.addCleanup(provider.close)
+                self.assertIsNone(provider.sample().temp)
+
+        vram_api = SimpleNamespace(
+            AmdSmiMemoryType=SimpleNamespace(VRAM=0),
+            amdsmi_get_gpu_memory_total=lambda _h, _t: (1 << 64) - 1,
+            amdsmi_get_gpu_memory_usage=lambda _h, _t: (1 << 64) - 1,
+        )
+        self.assertEqual(amdsmi._read_vram_bytes(vram_api, "gpu"), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

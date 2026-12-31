@@ -93,7 +93,8 @@ def _read_device(N, index: int) -> TccAdapter | None:
     packed_bdf = bdf[0] << 8 | bdf[1] << 3 | bdf[2]
     luid = (1 << 62) | domain << 16 | packed_bdf
     return TccAdapter(luid=luid, name=_text(_nvml_call(N, "nvmlDeviceGetName", handle)),
-                      vendor_id=VENDOR_NVIDIA, dedicated_vram=_nvml_call(N, "nvmlDeviceGetMemoryInfo", handle).total,
+                      vendor_id=VENDOR_NVIDIA,
+                      dedicated_vram=_value(getattr(_nvml_call(N, "nvmlDeviceGetMemoryInfo", handle), "total", None)) or 0,
                       shared_system=0, software=False, pci_address=bdf, pci_domain=domain,
                       driver_model="MCDM" if model == NVML_DRIVER_MCDM else "TCC")
 
@@ -276,4 +277,5 @@ class TccCounters:
             elif g.attributed:
                 g.dedicated = max(g.dedicated, float(used))
         luid = self.adapter.luid
-        return {luid: procs}, {luid: AdapterGpu(dedicated=float(memory.used))}
+        device_used = _value(getattr(memory, "used", None))
+        return {luid: procs}, {luid: AdapterGpu(dedicated=None if device_used is None else float(device_used))}

@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from contextlib import ExitStack
+from functools import cache
 
 import psutil
 
@@ -22,9 +23,10 @@ from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
 from .pdh import ENGINE_UNAVAILABLE_REASON, ProcGpu
-from .procinfo import AI_KINDS, ProcDetail, ProcInspector, VllmRole, classify, socket_host
+from .procinfo import AI_KINDS, ProcDetail, ProcInspector, VllmRole, classify, socket_hosts
 from .tcc import TccAdapter, TccCounters, _pci_identity, tcc_adapters
 from .telemetry import DeviceTelemetry
+from .webview import WebViewHost, read_process_link, resolve_webview_host
 
 if sys.platform == "win32":
     from . import dxgi
@@ -67,6 +69,7 @@ class ProcRow:
     ram: int | None = None  # system RAM (working set) from host.py; None = unknown, not zero
     cpu: float | None = None  # % of the whole machine from host.py; None until the second sample
     numa: NumaResidency | None = None
+    webview_host: WebViewHost | None = None
 
     @property
     def key(self) -> str:
@@ -685,8 +688,11 @@ class Collector:
                         or set(ports) != set(row.detail.ports)):
                     ports = []
             elif role is VllmRole.NONE:
-                if not ports and (host := socket_host(row.detail.cmdline)):
-                    ports = self.inspector.unix_sockets(row.pid, row.detail.create_time, host)
+                if not ports:
+                    hosts = socket_hosts(row.detail.cmdline)
+                    # Without --host, llama-server can still get a socket from LLAMA_ARG_HOST, which is not read.
+                    if hosts or (hosts is None and row.detail.name == "llama-server"):
+                        ports = self.inspector.unix_sockets(row.pid, row.detail.create_time, hosts)
                 parent_ports = self._parent_ports(row.pid)
                 parents = [self.inspector.get(pid) for pid in row.detail.parents or []]
             elif role.allows_discovery and not row.detail.vllm_ambiguous:
@@ -734,8 +740,17 @@ class Collector:
                 row.llm.notes.append("Parent-process API locked (401). Parent probes never send the worker's "
                                      "API key; parent server details are skipped.")
 
+        if BACKEND == "wddm":
+            self._add_webview_hosts(local_rows)
         self.inspector.prune(set(procs))
         return snap
+
+    @staticmethod
+    def _add_webview_hosts(rows: list[ProcRow]) -> None:
+        """Resolved again for every sample, so a hint never outlives its evidence. Rows share its lookups."""
+        read_link = cache(read_process_link)
+        for row in rows:
+            row.webview_host = resolve_webview_host(row.detail, read_link)
 
     def _scan_numa(self, rows: list[ProcRow], deep_pids: set[int], topology: C2CTopology,
                    now: float, deadline: float | None) -> None:

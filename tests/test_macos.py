@@ -155,6 +155,18 @@ class ParseTests(unittest.TestCase):
                                                "accumulatedGPUTime": 123, "IORegistryEntryID": 3}]),
                          {12: {3: 123}})
 
+    def test_missing_gpu_time_is_unknown_and_explicit_zero_is_kept(self):
+        self.assertEqual(macos.parse_clients([
+            {"IOUserClientCreator": "pid 1, app", "IORegistryEntryID": 7,
+             "AppUsage": [{"API": "Metal"}]},
+            {"IOUserClientCreator": "pid 2, app", "IORegistryEntryID": 8},
+            {"IOUserClientCreator": "pid 3, app", "IORegistryEntryID": 9,
+             "AppUsage": [{"API": "Metal", "accumulatedGPUTime": 0}]},
+            {"IOUserClientCreator": "pid 4, app", "IORegistryEntryID": 10, "accumulatedGPUTime": 0},
+            {"IOUserClientCreator": "pid 5, app", "IORegistryEntryID": 11,
+             "AppUsage": [{"API": "Metal", "accumulatedGPUTime": 5}, {"API": "Metal"}]},
+        ]), {1: {7: None}, 2: {8: None}, 3: {9: 0}, 4: {10: 0}, 5: {11: None}})
+
     def test_graphics_footprint_counts_only_graphics_categories(self):
         process = {"pid": 79379, "categories": {
             "Owned physical footprint (unmapped) (graphics)": {"dirty": 2162163712, "swapped": 0},
@@ -534,6 +546,102 @@ class CountersTests(unittest.TestCase):
         self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)  # fresh baseline, no lifetime spike
         procs, _ = self.sample(c, accel(), [client(1, "a", 20 * 10**9, cid=7)], now=4.0)
         self.assertEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 0.0)
+
+    def test_missing_gpu_time_restarts_the_client_baseline(self):
+        missing = object()
+        for nested in (True, False):
+            with self.subTest(nested=nested):
+                c, _ = self.counters({}, {1: ME})
+
+                def read(now, ns=missing):
+                    entry = {"IOUserClientCreator": "pid 1, app", "IORegistryEntryID": 7}
+                    record = {"API": "Metal"} if nested else entry
+                    if ns is not missing:
+                        record["accumulatedGPUTime"] = ns
+                    if nested:
+                        entry["AppUsage"] = [record]
+                    procs, _ = self.sample(c, accel(), [entry], now=now)
+                    g = procs[macos.ADAPTER_KEY][1]
+                    return g.gpu_pct if "engine" in g.available else None
+
+                read(1.0, 5_000_000_000)
+                observed = [
+                    read(2.0),
+                    read(3.0, 5_200_000_000),
+                    read(4.0, 5_450_000_000),
+                    read(5.0, 5_450_000_000),
+                ]
+                self.assertEqual(observed, [None, None, 25.0, 0.0])
+
+    def test_incomplete_gpu_time_does_not_hide_another_pid_or_memory(self):
+        c, _ = self.counters({1: GiB, 2: 2 * GiB}, {1: ME, 2: ME})
+        first = [client(1, "a", 5 * 10**9, cid=7), client(1, "a", 1 * 10**9, cid=8),
+                 client(2, "b", 4 * 10**9, cid=9)]
+        self.sample(c, accel(), first, now=1.0)
+        incomplete = {"IOUserClientCreator": "pid 1, a", "IORegistryEntryID": 8,
+                      "AppUsage": [{"API": "Metal", "accumulatedGPUTime": 1_200_000_000},
+                                   {"API": "Metal"}]}
+        second = [client(1, "a", 5_200_000_000, cid=7), incomplete,
+                  client(2, "b", 4_250_000_000, cid=9)]
+        procs, _ = self.sample(c, accel(), second, now=2.0)
+        busy, healthy = procs[macos.ADAPTER_KEY][1], procs[macos.ADAPTER_KEY][2]
+        self.assertNotIn("engine", busy.available)
+        self.assertEqual(busy.dedicated, GiB)
+        self.assertIn("engine", healthy.available)
+        self.assertAlmostEqual(healthy.gpu_pct, 25.0)
+        self.assertEqual(healthy.dedicated, 2 * GiB)
+        recovered = [client(1, "a", 5_400_000_000, cid=7), client(1, "a", 1_400_000_000, cid=8),
+                     client(2, "b", 4_500_000_000, cid=9)]
+        procs, _ = self.sample(c, accel(), recovered, now=3.0)
+        self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)
+        self.assertAlmostEqual(procs[macos.ADAPTER_KEY][2].gpu_pct, 25.0)
+        later = [client(1, "a", 5_650_000_000, cid=7), client(1, "a", 1_400_000_000, cid=8),
+                 client(2, "b", 4_750_000_000, cid=9)]
+        procs, _ = self.sample(c, accel(), later, now=4.0)
+        self.assertAlmostEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 25.0)
+        self.assertAlmostEqual(procs[macos.ADAPTER_KEY][2].gpu_pct, 25.0)
+
+    def test_repeated_missing_gpu_time_recovers_without_a_spike(self):
+        c, _ = self.counters({1: GiB}, {1: ME})
+        self.sample(c, accel(), [client(1, "a", 5 * 10**9, cid=7)], now=1.0)
+        omitted = {"IOUserClientCreator": "pid 1, a", "IORegistryEntryID": 7,
+                   "AppUsage": [{"API": "Metal"}]}
+        for now in (2.0, 3.0):
+            procs, _ = self.sample(c, accel(), [omitted], now=now)
+            self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)
+        procs, _ = self.sample(c, accel(), [client(1, "a", 6 * 10**9, cid=7)], now=4.0)
+        self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)
+        procs, _ = self.sample(c, accel(), [client(1, "a", 7 * 10**9, cid=7)], now=5.0)
+        self.assertAlmostEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 100.0)
+        procs, _ = self.sample(c, accel(), [client(1, "a", 7 * 10**9, cid=7)], now=6.0)
+        self.assertEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 0.0)
+
+    def test_missing_gpu_time_is_unknown_in_text_and_json(self):
+        c, _ = self.counters({1: GiB}, {1: ME})
+        self.sample(c, accel(), [client(1, "python3.13", 5 * 10**9, cid=7)], now=1.0)
+        omitted = {"IOUserClientCreator": "pid 1, python3.13", "IORegistryEntryID": 7,
+                   "AppUsage": [{"API": "Metal"}]}
+        procs, _ = self.sample(c, accel(), [omitted], now=2.0)
+        unknown = ProcRow(1, "python3.13", "AI", procs[macos.ADAPTER_KEY][1], ProcDetail(1, "python3.13"))
+        snap = Snapshot(taken=1, adapter=Adapter(1, "Apple M4", macos.VENDOR_APPLE, 16 * GiB, 0, False),
+                        adapters=[], nv=None, driver="macOS 26.3.1", cuda="",
+                        vram_total=16 * GiB, vram_used=GiB, shared_used=0, backend="metal", procs=[unknown])
+        line = next(line for line in to_text(snap).splitlines()
+                    if "python3.13" in line and line.lstrip()[:1].isdigit())
+        self.assertIn("n/a", line)
+        data = to_dict(snap)["processes"][0]
+        self.assertIsNone(data["gpu_pct"])
+        self.assertEqual(data["vram_bytes"], GiB)
+        idle_procs, _ = self.sample(c, accel(), [client(1, "python3.13", 5_200_000_000, cid=7)], now=3.0)
+        idle_procs, _ = self.sample(c, accel(), [client(1, "python3.13", 5_200_000_000, cid=7)], now=4.0)
+        idle = ProcRow(1, "python3.13", "AI", idle_procs[macos.ADAPTER_KEY][1], ProcDetail(1, "python3.13"))
+        idle_snap = Snapshot(taken=1, adapter=Adapter(1, "Apple M4", macos.VENDOR_APPLE, 16 * GiB, 0, False),
+                             adapters=[], nv=None, driver="macOS 26.3.1", cuda="",
+                             vram_total=16 * GiB, vram_used=GiB, shared_used=0, backend="metal", procs=[idle])
+        idle_line = next(line for line in to_text(idle_snap).splitlines()
+                         if "python3.13" in line and line.lstrip()[:1].isdigit())
+        self.assertRegex(idle_line, r"\s0\s")
+        self.assertEqual(to_dict(idle_snap)["processes"][0]["gpu_pct"], 0.0)
 
     def test_root_measures_every_process(self):
         c, poller = self.counters({}, {167: ROOT, 486: ME}, root=True)

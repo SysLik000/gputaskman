@@ -146,7 +146,7 @@ def _nvml_adapters() -> list[Adapter]:
             try:
                 name = N.nvmlDeviceGetName(h)
                 name = name.decode() if isinstance(name, bytes) else name
-                total = N.nvmlDeviceGetMemoryInfo(h).total
+                total = _value(getattr(N.nvmlDeviceGetMemoryInfo(h), "total", None)) or 0
             except Exception:
                 continue
             out.append(Adapter(luid=key, name=name, vendor_id=VENDOR_NVIDIA, dedicated_vram=total,

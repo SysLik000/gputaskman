@@ -217,10 +217,19 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
     return sample
 
 
+def _is_finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def match_adapter(sample: HostSample, device_used: float | None) -> int | None:
     """WSL's adapter LUIDs differ from the host's, so pair the host adapter whose dedicated usage matches
     NVML's device-wide usage. Ambiguous or distant matches return None: no host data beats wrong data."""
-    if device_used is None or not math.isfinite(device_used) or device_used <= 0 or not sample.adapters:
+    if not _is_finite_number(device_used) or device_used <= 0 or not sample.adapters:
         return None
     ranked = sorted(
         ((luid, a) for luid, a in sample.adapters.items() if a.dedicated is not None and math.isfinite(a.dedicated)),
@@ -457,7 +466,7 @@ class ContextTracker:
         start = dict(holders)
         replaced = set()
         for pid, started in start.items():
-            if isinstance(started, (int, float)) and math.isfinite(started):
+            if _is_finite_number(started):
                 if pid in self.seen and pid in self.starts and self.starts[pid] != started:
                     replaced.add(pid)
                 self.starts[pid] = started

@@ -200,8 +200,8 @@ def _gpu_ns(raw) -> int | None:
 
 def parse_clients(entries: list | None) -> dict[int, dict[int, int | None]]:
     """{pid: {client id: accumulated GPU ns}}. Rates are taken per client: a closed client takes its
-    accumulated time with it, so per-process sums would drop and hide real work. A malformed time is
-    None, so that process's GPU activity is unknown for the sample."""
+    accumulated time with it, so per-process sums would drop and hide real work. A malformed or missing
+    time is None, so that process's GPU activity is unknown for the sample."""
     out: dict[int, dict[int, int | None]] = defaultdict(dict)
     for i, e in enumerate(entries or []):
         if not isinstance(e, dict):
@@ -217,13 +217,13 @@ def parse_clients(entries: list | None) -> dict[int, dict[int, int | None]]:
             for u in usage:
                 if not isinstance(u, dict):
                     continue
-                ns = _gpu_ns(u.get("accumulatedGPUTime", 0))
+                ns = _gpu_ns(u.get("accumulatedGPUTime"))
                 if ns is None:
                     elapsed = None
                     break
                 elapsed += ns
         else:
-            elapsed = _gpu_ns(e.get("accumulatedGPUTime", 0))
+            elapsed = _gpu_ns(e.get("accumulatedGPUTime"))
         out[int(m[1])][cid] = elapsed
     return dict(out)
 

@@ -94,10 +94,10 @@ def _read_vram_bytes(api, handle, *, wsl: bool = False) -> tuple[int | None, int
     try:
         mtype = api.AmdSmiMemoryType.VRAM
         t = api.amdsmi_get_gpu_memory_total(handle, mtype)
-        if _number(t) is not None and t > 0:
+        if _number(t) is not None and 0 < t < (1 << 63):
             total = int(t)
         u = api.amdsmi_get_gpu_memory_usage(handle, mtype)
-        if _number(u) is not None and u >= 0 and (total is None or u <= total):
+        if _number(u) is not None and 0 <= u < (1 << 63) and (total is None or u <= total):
             used = int(u)
     except Exception:
         pass
@@ -107,9 +107,9 @@ def _read_vram_bytes(api, handle, *, wsl: bool = False) -> tuple[int | None, int
             if isinstance(vram, dict):
                 vt = _number(vram.get("vram_total"))
                 vu = _number(vram.get("vram_used"))
-                if total is None and vt is not None and vt > 0:
+                if total is None and vt is not None and 0 < vt * (1 << 20) < (1 << 63):
                     total = int(vt * (1 << 20))
-                if used is None and vu is not None and vu >= 0 and total is not None and vu * (1 << 20) <= total:
+                if used is None and vu is not None and 0 <= vu * (1 << 20) < (1 << 63) and total is not None and vu * (1 << 20) <= total:
                     used = int(vu * (1 << 20))
         except Exception:
             pass
@@ -119,7 +119,12 @@ def _read_vram_bytes(api, handle, *, wsl: bool = False) -> tuple[int | None, int
 
 
 def _number(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def _bdf(value):
@@ -247,7 +252,7 @@ class AmdSmi:
         try:
             temp = self._call("amdsmi_get_temp_metric", self.handle,
                               self.api.AmdSmiTemperatureType.EDGE, self.api.AmdSmiTemperatureMetric.CURRENT)
-            value = _number(temp)
+            value = _valid_metric(_number(temp))
             critical = getattr(self.api.AmdSmiTemperatureMetric, "CRITICAL", None)
             limit = (self._call("amdsmi_get_temp_metric", self.handle,
                                 self.api.AmdSmiTemperatureType.EDGE, critical)

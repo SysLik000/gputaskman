@@ -78,7 +78,10 @@ def _skip_path(path: str) -> bool:
     if path.startswith(_SPECIAL_PREFIXES) or path.endswith(" (deleted)"):
         return True
     return sys.platform == "darwin" and (path.startswith(_MAC_SKIP_PREFIXES) or any(p in path for p in _MAC_SKIP_PARTS))
-LLM_NAMES = ("llama-", "llama.", "ollama", "lm studio", "lmstudio", "llmster", "koboldcpp", "jan", "gpt4all", "llamafile")
+LLM_NAMES = ("llama-", "llama.", "ollama", "lm studio", "lmstudio", "llmster", "koboldcpp", "gpt4all", "llamafile")
+# "jan" also begins other names (janitor, Janus), so no letter or digit may follow it. The Jan app's own
+# processes still match: Jan, Jan-Desktop, jan-llama-worker, "Jan Helper (GPU)".
+_JAN_NAME = re.compile(r"jan(?![^\W_])")
 # GGUF file kind -> process kind, in display priority order
 MODEL_KINDS = {"LLM": "LLM", "decision model": "decision", "embedding model": "embedding",
                "reranker": "embedding", "speech model": "speech"}
@@ -722,20 +725,23 @@ def _create_time(pid: int) -> float:
         return 0.0
 
 
-def socket_host(cmdline: list[str]) -> str | None:
-    """The Unix socket llama-server was told to listen on: a --host value ending in .sock."""
+def socket_hosts(cmdline: list[str]) -> tuple[str, ...] | None:
+    """The Unix sockets in llama-server's --host: a comma-separated list, where sockets end in .sock.
+    Empty when --host names only TCP addresses, None when there is no --host. As in llama-server, the last one wins."""
     host = None
     for i, arg in enumerate(cmdline):
         if arg.startswith("--host="):
             host = arg[len("--host="):]
         elif arg == "--host" and i + 1 < len(cmdline):
             host = cmdline[i + 1]
-    return host if host and host.endswith(".sock") else None
+    if host is None:
+        return None
+    return tuple(part for part in map(str.strip, host.split(",")) if part.endswith(".sock"))
 
 
-def unix_sockets(pid: int, wanted: str | None = None) -> list[str]:
+def unix_sockets(pid: int, wanted: tuple[str, ...] | None = None) -> list[str]:
     """Addresses of the Unix sockets a process has open, by llama-server's rule that their names end in .sock,
-    optionally only the one at `wanted`. Read from the process's own /proc entries, since it can be in a
+    optionally only those at the `wanted` paths. Read from the process's own /proc entries, since it can be in a
     container. Linux only."""
     if sys.platform != "linux":
         return []
@@ -745,7 +751,7 @@ def unix_sockets(pid: int, wanted: str | None = None) -> list[str]:
     except OSError:
         return []
     if wanted is not None:
-        named = [(inode, path) for inode, path in named if path == wanted]
+        named = [(inode, path) for inode, path in named if path in wanted]
     held = set()
     for fd in glob.glob(f"/proc/{pid}/fd/*") if named else ():
         with contextlib.suppress(OSError):  # closed meanwhile
@@ -767,7 +773,7 @@ class ProcInspector:
         self._cache: dict[int, ProcDetail] = {}
         self._ports: dict[int, list[int]] = {}
         self._ports_time = 0.0
-        self._sockets: dict[tuple[int, float, str], tuple[float, list[str]]] = {}
+        self._sockets: dict[tuple[int, float, tuple[str, ...] | None], tuple[float, list[str]]] = {}
 
     def _refresh_ports(self) -> None:
         if time.time() - self._ports_time < self.PORTS_INTERVAL:
@@ -799,13 +805,13 @@ class ProcInspector:
         self._refresh_ports()
         return self._ports.get(pid, [])
 
-    def unix_sockets(self, pid: int, create_time: float, host: str) -> list[str]:
-        """The socket named by --host, if this process holds it. The fd walk is rechecked at most every
-        PORTS_INTERVAL, like ports."""
-        key = (pid, create_time, host)
+    def unix_sockets(self, pid: int, create_time: float, hosts: tuple[str, ...] | None) -> list[str]:
+        """The sockets named by --host that this process holds, or every .sock it holds when hosts is None.
+        The fd walk is rechecked at most every PORTS_INTERVAL, like ports."""
+        key = (pid, create_time, hosts)
         found = self._sockets.get(key)
         if found is None or time.time() - found[0] >= self.PORTS_INTERVAL:
-            found = self._sockets[key] = (time.time(), unix_sockets(pid, host))
+            found = self._sockets[key] = (time.time(), unix_sockets(pid, hosts))
         return found[1]
 
     def exclusive_ports(self, pid: int) -> list[int]:
@@ -946,7 +952,7 @@ def classify(d: ProcDetail, engines: dict[str, float]) -> str:
             return k
     if any(m.has_model_evidence and m.kind_hint == "decision model" for m in d.models):
         return "decision?"
-    if d.vllm_role is not VllmRole.NONE or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES):
+    if d.vllm_role is not VllmRole.NONE or "llama.cpp" in d.runtimes or n.startswith(LLM_NAMES) or _JAN_NAME.match(n):
         return "LLM"
     if d.foundry_local:
         return "AI"

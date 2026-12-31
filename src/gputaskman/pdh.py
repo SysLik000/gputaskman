@@ -25,11 +25,16 @@ ENGINE_UNAVAILABLE_REASON = (
 
 
 def valid_memory_counter(value: float) -> bool:
-    return 0 <= value < 1 << 63  # excludes non-finite values and unsigned -1
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1 << 63
 
 
 def valid_engine_counter(value: float) -> bool:
-    return math.isfinite(value) and 0 <= value <= MAX_PROCESS_ENGINE_PERCENT
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and 0 <= value <= MAX_PROCESS_ENGINE_PERCENT
+    except OverflowError:
+        return False
 
 
 class _Value(ctypes.Union):

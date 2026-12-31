@@ -70,6 +70,17 @@ KIND_STYLE = {
     "kernel": "grey50", "system": "grey50", "wsl-vm": "bold spring_green2", "external": "grey50",
 }
 SEG_STYLE = {"weights": "magenta", "kv": "dark_orange", "compute": "yellow", "runtime": "grey58", "unknown": "grey42"}
+HOST_NAME_CELLS = 28
+WEBVIEW_HINT_SOURCE = {"argument": "command line", "ancestor": "parent chain"}
+
+
+def process_label(r: ProcRow) -> Text:
+    """The process name, or the likely WebView2 host. Only the host name is shortened, never its "?" marker."""
+    if r.webview_host is None:
+        return Text(r.name)
+    label = Text(r.webview_host.name)
+    label.truncate(HOST_NAME_CELLS, overflow="ellipsis")
+    return label.append("?").append(" (WebView2)", style="grey62")
 
 
 def kind_label(kind: str) -> Text:
@@ -324,7 +335,7 @@ class GpuTaskManager(App):
     #charts { height: auto; }
     #chart-note { height: auto; color: $text-muted; }
     #procs { height: 1fr; min-height: 4; }
-    #inspector { height: auto; max-height: 30%; overflow-y: auto; border: round $secondary; padding: 0 1; }
+    #inspector-scroll { height: auto; max-height: 30%; overflow-y: auto; border: round $secondary; padding: 0 1; }
     """
     BINDINGS = [
         Binding("q", "quit", "Quit"),
@@ -389,6 +400,7 @@ class GpuTaskManager(App):
         self.sorts = self._visible_sorts()
         self._histories: dict[int, dict[str, deque]] = {}
         self._row_snapshots: dict[str, Snapshot] = {}
+        self._inspected_key: str | None = None
         self.selected_key: str | None = None  # ProcRow.key: Linux and Windows host PIDs can collide
         self.sort_idx = 0
         self.sort_reverse = False
@@ -448,7 +460,8 @@ class GpuTaskManager(App):
                 yield Static(id="chart-note")
         table = DataTable(id="procs", cursor_type="row", zebra_stripes=True)
         yield table
-        yield Static("", id="inspector")
+        with VerticalScroll(id="inspector-scroll"):
+            yield Static("", id="inspector")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1219,7 +1232,7 @@ class GpuTaskManager(App):
                                 Text("…", justify="right", style="grey62") if known and r.cpu is None else pct(r.cpu)]
             t.add_row(
                 Text(r.pid_label, justify="right", style="grey62" if r.host else ""),
-                Text(r.name),
+                process_label(r),
                 kind_label(r.kind),
                 Text(" ".join(r.detail.runtimes[:3]), style="grey70"),
                 Text(vram_label(r.gpu), justify="right", style="bold" if r.gpu.attributed else "grey62"), shared, paged,
@@ -1244,6 +1257,9 @@ class GpuTaskManager(App):
                     *([Text(str(index))] if multi else []),
                     key=f"~summary-{index}-{n}",  # no ":" so selected_pid never reads a PID from it
                 )
+        process = t.columns["Process"]
+        process.content_width = max(process.content_width if saved_scroll_x else 0,
+                                    *(cell.cell_len for cell in (process.label, *t.get_column("Process"))))
         if keep is not None:
             try:
                 t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
@@ -1269,15 +1285,19 @@ class GpuTaskManager(App):
             return
         s = self._row_snapshots.get(self.selected_key, self.snap)
         r = next((x for x in s.procs if x.key == self.selected_key), None) if s else None
+        scroll = self.query_one("#inspector-scroll", VerticalScroll)
+        if self._inspected_key != self.selected_key:
+            self._inspected_key = self.selected_key
+            scroll.scroll_home(animate=False)
         if r is None:
-            panel.border_title = ""
+            scroll.border_title = ""
             panel.update(Text("Select a process (↑/↓) to see what's inside its GPU memory.  Press ? to learn what's knowable.", style="grey62"))
             return
         where = {"windows": "Windows PID ", "outside": "host PID ", "nvml": "host PID "}.get(r.origin, "") if r.host else ""
         title = f"{r.name} ({where}{r.pid}) - {r.kind}"
         if r.gpu_index is not None:
             title += " - GPU unknown" if s.backend == "wsl" and not r.host else f" - GPU {r.gpu_index}"
-        panel.border_title = escape(title)
+        scroll.border_title = escape(title)
         out: list = []
         e = r.gpu.engines
         wddm = has_wddm_counters(s, r)
@@ -1301,6 +1321,12 @@ class GpuTaskManager(App):
             hdr.append("   runtime ", style="grey62")
             hdr.append(" ".join(r.detail.runtimes), style="cyan")
         out.append(hdr)
+        if r.webview_host is not None:
+            hint = Text(f"Host hint: {r.webview_host.name}? ({WEBVIEW_HINT_SOURCE[r.webview_host.source]}). "
+                        "May also serve other apps.")
+            if not r.llm:
+                hint.append(" " + explain(r), style="grey70")
+            out.append(hint)
         if line := numa_line(s, r):
             out.append(Text(line))
             out.append(Text(numa_note(s), style="grey62"))
@@ -1419,7 +1445,8 @@ class GpuTaskManager(App):
             for n in v.notes:
                 out.append(Text("• " + n, style="bold red" if n.startswith("!") else "grey70"))
         else:
-            out.append(Text(explain(r), style="grey70"))
+            if r.webview_host is None:
+                out.append(Text(explain(r), style="grey70"))
             for m in r.detail.models:
                 kind = f", {m.kind_label}" if m.kind_label else ""
                 out.append(Text(f"file: {m.store_name or m.path}  ({gb(m.size)}, {m.evidence}{kind})", style="magenta"))
@@ -1434,7 +1461,7 @@ class GpuTaskManager(App):
         if r.detail.ports:
             out.append(Text("listening: " + ", ".join(map(str, r.detail.ports[:8])), style="grey50"))
         if r.detail.cmdline:
-            out.append(Text(" ".join(redact_cmdline(r.detail.cmdline))[:400], style="grey42", overflow="ellipsis"))
+            out.append(Text(" ".join(redact_cmdline(r.detail.cmdline)), style="grey42", overflow="fold"))
         elif r.detail.access_denied:
             out.append(Text("(protected process - run elevated for runtime/file details)", style="grey42"))
         panel.update(Group(*out))

@@ -267,7 +267,7 @@ def api_key(cmd: list[str]) -> str | None:
         key, val = arg, None
         if "=" in arg and arg.startswith("--"):
             key, val = arg.split("=", 1)
-        if key != "--api-key":
+        if key.replace("_", "-") != "--api-key":
             continue
         if val is None and i + 1 < len(cmd):
             val = cmd[i + 1]

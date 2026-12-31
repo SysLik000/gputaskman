@@ -63,6 +63,7 @@ cli.py ──► Collector.sample()  (collector.py)
             ├─ WSL host        wslhost.py: HostStream (powershell PDH via interop), ContextTracker
             ├─ C2C placement   grace.py (native Linux NUMA mappings, separate from NVML VRAM)
             ├─ processes       procinfo.py: runtime DLLs, mapped files, cmdline, classify()
+            ├─ WebView2 hosts  webview.py: display hint only, never ownership, classification or an export
             ├─ model naming    stores.py (Ollama, LM Studio, Hugging Face), gguf.py (header, kind, sizes)
             ├─ LLM detail      llm.py: buffer logs, ServerProber (local APIs), build_view()
             └─ app adapters    handy.py (settings + bounded log tail)

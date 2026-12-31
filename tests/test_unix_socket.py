@@ -61,10 +61,10 @@ def listener(name="my llm:1.sock", *, key=None, redirect=None):
 
 @unittest.skipUnless(sys.platform == "linux", "found and opened through /proc")
 class UnixSocketTests(unittest.TestCase):
-    def sample(self, cmdline):
+    def sample(self, cmdline, name="llama-server"):
         """This process as the llama-server, with only its GPU memory made up."""
         pid = os.getpid()
-        c = collector({pid: ProcDetail(pid, "llama-server", cmdline=cmdline, create_time=1.0, parents=[])}, {})
+        c = collector({pid: ProcDetail(pid, name, cmdline=cmdline, create_time=1.0, parents=[])}, {})
         c.counters.sample.return_value = ({0: {pid: ProcGpu(dedicated=512 * MiB, shared=0)}},
                                           {0: AdapterGpu(dedicated=512 * MiB, shared=0)})
         with patch("gputaskman.collector.BACKEND", "nvml"), \
@@ -89,11 +89,32 @@ class UnixSocketTests(unittest.TestCase):
         self.assertEqual(seen, [("/props", None)])
         self.assertIn("Local API on its Unix socket wants an API key", to_text(snap))
 
-    def test_only_the_socket_named_by_host_is_probed(self):
+    def test_every_socket_in_host_is_checked(self):
+        with listener("a.sock", key="a-key") as (a, a_seen), listener("b.sock", key="b-key") as (b, b_seen):
+            self.sample(["llama-server", "--host", f"{a},{b}"])
+            self.assertEqual((a_seen, b_seen), ([("/props", None)], [("/props", None)]))  # both locked, both tried
+            for hosts in (f"{a},{b}", f"127.0.0.1, {b} ,{a}"):
+                with self.subTest(hosts=hosts):
+                    _, snap = self.sample(["llama-server", "--host", hosts, "--api-key", "b-key"])
+                    self.assertTrue(snap.procs[0].llm.server.url.endswith(b))
+            a_seen.clear()
+            _, snap = self.sample(["llama-server", "--host", a, "--host", b, "--api-key", "b-key"])
+        self.assertEqual(a_seen, [])  # the last --host wins
+        self.assertTrue(snap.procs[0].llm.server.url.endswith(b))
+
+    def test_without_host_the_sockets_llama_server_holds_are_checked(self):
+        with listener() as (path, seen):
+            _, snap = self.sample(["ollama", "runner"], name="ollama")  # not llama-server
+            self.assertIsNone(snap.procs[0].llm.server)
+            self.assertEqual(seen, [])
+            _, snap = self.sample(["llama-server"])  # as with LLAMA_ARG_HOST
+        self.assertEqual(snap.procs[0].llm.server.url, f"unix:///proc/{os.getpid()}/root{path}")
+
+    def test_only_sockets_named_by_host_are_probed(self):
         with listener() as (path, seen), listener("other.sock") as (_, other_seen):
-            for cmdline in (["llama-server"], ["llama-server", "--host", path.replace(".sock", "x.sock")]):
-                with self.subTest(cmdline=cmdline):
-                    _, snap = self.sample(cmdline)
+            for host in (path.replace(".sock", "x.sock"), "127.0.0.1", "0.0.0.0,::1", ""):
+                with self.subTest(host=host):
+                    _, snap = self.sample(["llama-server", "--host", host])
                     self.assertIsNone(snap.procs[0].llm.server)
             self.assertEqual((seen, other_seen), ([], []))
             _, snap = self.sample(["llama-server", "--host", path])
@@ -104,11 +125,11 @@ class UnixSocketTests(unittest.TestCase):
         inspector = ProcInspector()
         with patch("gputaskman.procinfo.unix_sockets", return_value=["unix://x.sock"]) as lookup:
             for _ in range(3):
-                self.assertEqual(inspector.unix_sockets(7, 1.0, "/x.sock"), ["unix://x.sock"])
-            inspector.unix_sockets(7, 2.0, "/x.sock")  # a reused PID is looked up again
+                self.assertEqual(inspector.unix_sockets(7, 1.0, None), ["unix://x.sock"])
+            inspector.unix_sockets(7, 2.0, None)  # a reused PID is looked up again
             self.assertEqual(lookup.call_count, 2)
             inspector.prune(set())
-            inspector.unix_sockets(7, 1.0, "/x.sock")
+            inspector.unix_sockets(7, 1.0, None)
             self.assertEqual(lookup.call_count, 3)
 
     def test_nothing_is_sent_when_another_process_answers_at_the_path(self):
@@ -120,6 +141,20 @@ class UnixSocketTests(unittest.TestCase):
             self.assertIsNone(probe_server(taken_over, key="private-key"))
             self.assertEqual(seen, [])
             other.communicate(b"\n")
+
+    def test_nothing_is_sent_to_a_socket_inherited_from_another_process(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as parent:
+            parent.bind(os.path.join(folder, "parent.sock"))
+            parent.listen()
+            parent.settimeout(5)
+            with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+                                  pass_fds=[parent.fileno()]) as child:
+                address, = unix_sockets(child.pid)  # held by the child, but this process listens on it
+                self.assertIsNone(probe_server(address, key="private-key"))
+                connection, _ = parent.accept()
+                with connection:
+                    self.assertEqual(connection.recv(1), b"")
+                child.communicate(b"\n")
 
     def test_redirects_are_not_followed(self):
         with tcp_listener() as (port, other_seen), listener(redirect=f"http://127.0.0.1:{port}/props") as (_, seen):

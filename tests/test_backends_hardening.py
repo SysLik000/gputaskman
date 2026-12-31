@@ -86,6 +86,50 @@ class BackendsHardeningTests(unittest.TestCase):
             os.unlink(os.path.join(d, "name"))
             os.rmdir(d)
 
+    def test_tcc_and_linux_validate_nvml_device_memory_readings(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gputaskman import linux, tcc
+        from gputaskman.tcc import TccAdapter, TccCounters
+
+        adapter = TccAdapter(
+            luid=1, name="H100", vendor_id=0x10DE, dedicated_vram=80 << 30,
+            shared_system=0, software=False, pci_address=(1, 0, 0), pci_domain=0, driver_model="TCC",
+        )
+        for bad_used in (None, 10**400, (1 << 64) - 1, -1, float("nan"), True):
+            with self.subTest(bad_used=bad_used):
+                fake_nvml = SimpleNamespace(
+                    ok=True,
+                    _faulted=False,
+                    _read=lambda fn, *a: fn(*a),
+                )
+                fake_N = SimpleNamespace(
+                    nvmlDeviceGetMemoryInfo=lambda _h, *_a: SimpleNamespace(used=bad_used, total=80 << 30),
+                    nvmlDeviceGetComputeRunningProcesses=lambda _h: [],
+                )
+                c = TccCounters(adapter, nvml=fake_nvml)
+                c._locate = lambda: ("h0", "0000:01:00.0")
+                with patch("gputaskman.tcc.nvml_mod.N", fake_N), patch("gputaskman.tcc.nvml_mod.LOST", set()):
+                    _, adapters = c.sample()
+                self.assertIsNone(adapters[1].dedicated)
+
+        bad_total = (1 << 64) - 1
+        fake_N_enum = SimpleNamespace(
+            nvmlInit=lambda: None,
+            nvmlShutdown=lambda: None,
+            nvmlDeviceGetCount=lambda: 1,
+            nvmlDeviceGetHandleByIndex=lambda _i: "h0",
+            nvmlDeviceGetDriverModel=lambda _h: (tcc.NVML_DRIVER_TCC, tcc.NVML_DRIVER_TCC),
+            nvmlDeviceGetPciInfo=lambda _h: SimpleNamespace(busId=b"0000:01:00.0"),
+            nvmlDeviceGetName=lambda _h: b"H100",
+            nvmlDeviceGetMemoryInfo=lambda _h: SimpleNamespace(total=bad_total, used=0),
+        )
+        self.assertEqual(tcc._read_device(fake_N_enum, 0).dedicated_vram, 0)
+        with patch.object(linux, "N", fake_N_enum):
+            adapters_linux = linux._nvml_adapters()
+        self.assertEqual(adapters_linux[0].dedicated_vram, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
