@@ -763,15 +763,18 @@ class Collector:
         for row in snap.procs:
             if row.origin == "nvml" or not chromium_eligible(row.detail, row.name):
                 continue
+            created = row.detail.create_time
             if row.host and row.origin == "windows":
                 reader = host_link
+                link = self._host_links.get(row.pid)
+                created = link.created if link is not None else 0.0
             elif row.host:
                 continue
             elif BACKEND == "wddm":
                 reader = windows_link
             else:
                 reader = unix_link
-            row.chromium_ancestry = resolve_ancestry(row.pid, row.name, row.detail.create_time, reader)
+            row.chromium_ancestry = resolve_ancestry(row.pid, row.name, created, reader)
 
     def _scan_numa(self, rows: list[ProcRow], deep_pids: set[int], topology: C2CTopology,
                    now: float, deadline: float | None) -> None:
@@ -917,10 +920,7 @@ class Collector:
             else:
                 name = raw if raw in ("System", "Idle", "?") or raw.lower().endswith(".exe") else f"{raw}.exe"
                 kind = "kernel" if pid == 4 else classify(ProcDetail(pid, name), g.engines)
-            link = hs.links.get(pid)
-            created = link.created if link is not None else 0.0
-            host_rows.append(ProcRow(pid, name, kind, g, ProcDetail(pid, name, create_time=created),
-                                     host=True, origin="windows"))
+            host_rows.append(ProcRow(pid, name, kind, g, ProcDetail(pid, name), host=True, origin="windows"))
         # Largest first; Linux rows sit right under the WSL VM row, whose total they share.
         host_rows.sort(key=lambda r: -r.gpu.dedicated)
         at = next((i + 1 for i, r in enumerate(host_rows) if r.kind == "wsl-vm"), 0)

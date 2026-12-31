@@ -19,6 +19,7 @@ from gputaskman.dxgi import Adapter
 from gputaskman.nvml import NvDevice
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector
+from gputaskman.report import to_json_dict
 from gputaskman.webview import ProcessLink
 from gputaskman.chromium import (read_linux_process_link, read_macos_process_link, read_unix_process_link,
                                 resolve_ancestry)
@@ -300,6 +301,31 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         _, bare_text = await self.inspect("wsl", bare_snap, "w3000")
         self.assertNotIn("Parent · WhatsApp.exe", bare_text)
         self.assertNotIn("[W:2000]", bare_text)
+
+    def test_wsl_host_links_keep_json_started_at_unknown(self):
+        processes = {3000: detail(3000, "electron", "/opt/Notes/electron", "--type=gpu-process")}
+        readers = Readers({
+            3000: ProcessLink("electron", 100.0, 2000),
+            2000: ProcessLink("NotesLinux", 90.0, 1),
+        }, windows={
+            3000: ProcessLink("msedgewebview2.exe", 100.0, 2000),
+            2000: ProcessLink("WhatsApp.exe", 90.0, 900),
+        }, details=processes)
+        host = windows_host(
+            [["dedicated usage", WSL_LUID, USED],
+             ["local usage", f"pid_42_{WSL_LUID}", 2 * GiB],
+             ["local usage", f"pid_3000_{WSL_LUID}", 412 * MiB],
+             ["non local usage", f"pid_3000_{WSL_LUID}", 0]],
+            {"42": "vmwp", "3000": "msedgewebview2"},
+            readers.windows)
+        adapter = Adapter(WSL_KEY, "NVIDIA Test", 0x10DE, 16 * GiB, 0, False)
+        snap = sample(collector("wsl", processes, {3000: None}, host=host, adapter=adapter), "wsl", readers)
+        host_row = next(r for r in snap.procs if r.host and r.pid == 3000)
+        self.assertEqual(host_row.chromium_ancestry.lines("W:"), ["Parent · WhatsApp.exe [W:2000]"])
+        exported = next(p for p in to_json_dict(snap)["processes"] if p["host"] == "windows" and p["pid"] == 3000)
+        self.assertIsNone(exported["started_at"])
+        self.assertEqual(exported["name"], "msedgewebview2.exe")
+        self.assertEqual(exported["vram_bytes"], 412 * MiB)
 
     async def test_broker_stops_the_walk_before_a_nicer_ancestor(self):
         processes = {3000: detail(3000, "msedgewebview2.exe", WEBVIEW, "--type=gpu-process")}
