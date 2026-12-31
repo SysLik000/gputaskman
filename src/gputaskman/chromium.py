@@ -66,9 +66,7 @@ def resolve_ancestry(pid: int, name: str, created: float,
         stripped = name[:-4] if name.casefold().endswith(".exe") else name
         if _fold(child.name) != _fold(stripped) and _fold(child.name) + ".exe" != _fold(name):
             return None
-    if created and (not child.created or abs(child.created - created) > SAME_START_SECS):
-        return None
-    if not child.created:
+    if not created or not child.created or abs(child.created - created) > SAME_START_SECS:
         return None
     hops = []
     seen = {pid}

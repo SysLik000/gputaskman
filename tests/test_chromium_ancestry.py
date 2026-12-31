@@ -20,7 +20,8 @@ from gputaskman.nvml import NvDevice
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector
 from gputaskman.webview import ProcessLink
-from gputaskman.chromium import read_linux_process_link, read_macos_process_link, read_unix_process_link
+from gputaskman.chromium import (read_linux_process_link, read_macos_process_link, read_unix_process_link,
+                                resolve_ancestry)
 from gputaskman.wslhost import _SCRIPT, parse_line
 
 GiB = 1 << 30
@@ -315,6 +316,48 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Parent · msedgewebview2.exe [2000]", text)
         self.assertNotIn("WhatsApp.exe", text)
         self.assertNotIn("Ancestor (3 hops)", text)
+
+
+class AncestryGuardTests(unittest.TestCase):
+    def test_start_time_mismatch_gives_no_ancestry(self):
+        links = {
+            3000: ProcessLink("msedgewebview2.exe", 50.0, 2000),
+            2000: ProcessLink("WhatsApp.exe", 40.0, 1),
+        }
+        self.assertIsNone(resolve_ancestry(3000, "msedgewebview2.exe", 100.0, links.get))
+
+    def test_unknown_start_time_gives_no_ancestry(self):
+        links = {
+            3000: ProcessLink("msedgewebview2.exe", 100.0, 2000),
+            2000: ProcessLink("WhatsApp.exe", 90.0, 1),
+        }
+        self.assertIsNone(resolve_ancestry(3000, "msedgewebview2.exe", 0.0, links.get))
+
+    def test_newer_parent_does_not_keep_a_stale_chain(self):
+        links = {
+            3000: ProcessLink("msedgewebview2.exe", 100.0, 2000),
+            2000: ProcessLink("WhatsApp.exe", 110.0, 1),
+        }
+        self.assertIsNone(resolve_ancestry(3000, "msedgewebview2.exe", 100.0, links.get))
+
+    def test_walk_stops_at_four_hops(self):
+        links = {
+            10: ProcessLink("electron", 100.0, 9),
+            9: ProcessLink("electron", 90.0, 8),
+            8: ProcessLink("electron", 80.0, 7),
+            7: ProcessLink("electron", 70.0, 6),
+            6: ProcessLink("electron", 60.0, 5),
+            5: ProcessLink("Slack", 50.0, 1),
+        }
+        ancestry = resolve_ancestry(10, "electron", 100.0, links.get)
+        self.assertIsNotNone(ancestry)
+        self.assertEqual(ancestry.lines(), [
+            "Parent · electron [9]",
+            "Ancestor (2 hops) · electron [8]",
+            "Ancestor (3 hops) · electron [7]",
+            "Ancestor (4 hops) · electron [6]",
+        ])
+        self.assertNotIn("Slack", " ".join(ancestry.lines()))
 
 
 class HostProducerTests(unittest.TestCase):

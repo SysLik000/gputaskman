@@ -1494,6 +1494,20 @@ table and inspector showed the right hosts over 24 refreshes. Both rows held 0 M
 until you press `a`. Elevated hosts, WebView2 rows with VRAM in use, and one process with memory on two GPUs were not
 tested live.
 
+### Embedded Chromium parent labels
+
+The inspector can also show the OS parent and ancestors of an embedded Chromium GPU process, including WebView2,
+CefSharp, Qt WebEngine and Electron. A nested WebView2 GPU row still keeps its own name and the separate host hint, and
+then adds lines such as `Parent · msedgewebview2.exe [2000]` and `Ancestor (2 hops) · WhatsApp.exe [1000]`. WSL Windows
+rows use `[W:pid]` so a guest PID cannot be read as a Windows PID.
+
+These labels are display only. They do not change the process name, kind, bytes, WebView2 hint, sorting, totals,
+`--once`, `--json` or recordings. The walk uses process links, not command-line parent numbers. It stops after four
+hops, at a broker or other stop name, or when a start time is missing, reused or newer than its child. Linux reads
+`/proc/<pid>/stat` and `/proc/<pid>/exe` and rejects a reused PID. macOS reads `libproc`. WSL guest rows use the local
+reader; `W:` rows use verified links from the same Windows host sample. A host sample with names but no links shows no
+parent. Live WSL, Windows and Linux GPU rows were not checked on this review machine.
+
 ## LLM and model support
 
 | Runtime | Current support |
@@ -1679,6 +1693,7 @@ Identification is designed to stay cheap. Unless specified, timings are from one
 | Windows MCDM discovery and counters | GB300 plus RTX PRO 6000, Windows 11 ARM64, driver 621.21. KMT enumeration, type, PCI and close took 1.18 ms first, 0.064 ms median over 30 warm reads. PDH open, prime and close took 1.15 ms median and sampling took 4.65 ms median | KMT only when NVML finds a missing MCDM adapter, at discovery and every 5 s in the TUI. One PDH query per matched collector, sampled each refresh |
 | NVML C2C mode | Same GB300 and driver, 30 warm reads. Median 0.013 ms on Windows and 0.006 ms in WSL2 | Once per refresh for the selected NVIDIA GPU with matched telemetry on Windows or WSL2 |
 | WebView2 host hint (parent PID, start time and image name of single processes) | 0.03 ms median, 0.44 ms max per process read over 90,000 calls; 0.10-0.11 ms median, 0.62 ms max for a host two parents up; 0.34-0.37 ms median, 1.38 ms max for all 13 WebView2 processes of Windows Search and Teams, 11 of which name their host in the command line (Windows 11 build 26200, not elevated, Python 3.12.10) | Every refresh of each GPU shown, native Windows only, for `msedgewebview2.exe` rows. One read per row confirms the PID still belongs to the same process; when the command line does not name the host, up to four more for its parents, shared between that GPU's rows. The 13-process timing predates that confirming read for the 11 rows whose command line names the host. psutil's parent lookup lists every process: about 6.9 ms for the same two parents |
+| Embedded Chromium parent labels (start time, parent PID and image name) | Unmeasured. Native Windows reuses the WebView2 limited-handle read. Linux and macOS pin start time across the read. The WSL host stream opens every Windows process once per sample with the same limited rights | Every refresh, for eligible Chromium GPU rows only. At most four parents. WSL `W:` rows use the links from that host sample and do not query the guest PID map |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
 | Linux C2C detection | Without C2C (RTX 5080, R620): 0.36 ms first call, 0.004 ms median in 30 warm calls. With C2C and sysfs discovery: 1.54–4.04 ms first call, 0.37–1.17 ms warm median (1.38 ms max in 30 reads per system across GH200 9–18 sysfs nodes on R580/R620, GB200 34 nodes on R595, GB300 34 nodes on R620) | Once per native Linux NVIDIA collector |
 | Linux C2C `numa_maps` and PID check | Per-process medians of 0.48–5.90 ms with Pythia-160M split across CPU and GPU, 1.91–5.87 ms with another 8 GiB of touched CPU RAM. Max 23.95 ms across 88 reads (11 per case on GH200 R580 and R620, GB200 R595, GB300 R620). Synthetic Linux x86-64 stress test on a Threadripper PRO 7975WX with 4 KiB pages, mapping the same 128 MiB region 1,024 times. Walking the 128 GiB of mappings took 700 ms median across three reads. These shared pages do not represent a 128 GiB model. | Cached for 5 s by PID and start time across GPUs in the TUI. The TUI and recorder share the 150 ms scan budget with process inspection. Partial walks are discarded. When the first walk times out, retries back off from 5 s to 60 s. A blocking kernel read can overrun the deadline. |
@@ -1976,6 +1991,7 @@ downloads are bundled in this repository.
 | `adl.py`, `amdsmi.py` | Optional AMD device readings |
 | `procinfo.py` | Runtime, mapped-file, and process discovery |
 | `webview.py` | Likely host app of a WebView2 process, for display only |
+| `chromium.py` | Parent and ancestor labels for embedded Chromium GPU processes, for display only |
 | `stores.py` | Friendly names from Ollama, LM Studio, and Hugging Face model stores |
 | `gguf.py` | Model metadata, kind, and size estimates |
 | `llm.py` | Buffer logs, local server probing, and breakdowns |
