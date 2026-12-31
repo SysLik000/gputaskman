@@ -64,7 +64,9 @@ def resolve_ancestry(pid: int, name: str, created: float,
         return None
     if name and _fold(child.name) != _fold(name) and not (is_runtime(child.name) and is_runtime(name)):
         stripped = name[:-4] if name.casefold().endswith(".exe") else name
-        if _fold(child.name) != _fold(stripped) and _fold(child.name) + ".exe" != _fold(name):
+        truncated = len(name) == 15 and _fold(child.name).startswith(_fold(name))
+        if (not truncated and _fold(child.name) != _fold(stripped)
+                and _fold(child.name) + ".exe" != _fold(name)):
             return None
     if not created or not child.created or abs(child.created - created) > SAME_START_SECS:
         return None

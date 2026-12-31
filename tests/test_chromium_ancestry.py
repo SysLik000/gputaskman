@@ -215,6 +215,21 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Parent · QtWebEngineProcess [431]", text)
         self.assertIn("Ancestor (2 hops) · Notes [430]", text)
 
+    async def test_linux_qt_truncated_comm_name_still_shows_ancestors(self):
+        exe = "/usr/lib/qt6/libexec/QtWebEngineProcess"
+        processes = {4300: detail(4300, "QtWebEngineProc", exe, "--type=gpu-process")}
+        readers = Readers({
+            4300: ProcessLink("QtWebEngineProcess", 100.0, 431),
+            431: ProcessLink("QtWebEngineProcess", 90.0, 430),
+            430: ProcessLink("Notes", 80.0, 1),
+        }, details=processes)
+        snap = sample(collector("nvml", processes, {4300: 412 * MiB}), "nvml", readers)
+        title, text = await self.inspect("nvml", snap, "4300")
+        self.assertEqual(title, "QtWebEngineProc (4300) - app")
+        self.assertIn("VRAM 412 MB", text)
+        self.assertIn("Parent · QtWebEngineProcess [431]", text)
+        self.assertIn("Ancestor (2 hops) · Notes [430]", text)
+
     async def test_macos_electron_parent(self):
         exe = "/Applications/Orbit.app/Contents/Frameworks/Orbit Helper (GPU).app/Contents/MacOS/Orbit Helper (GPU)"
         processes = {3000: detail(3000, "Orbit Helper (GPU)", exe, "--type=gpu-process")}
@@ -358,6 +373,23 @@ class AncestryGuardTests(unittest.TestCase):
             2000: ProcessLink("WhatsApp.exe", 90.0, 1),
         }
         self.assertIsNone(resolve_ancestry(3000, "msedgewebview2.exe", 0.0, links.get))
+
+    def test_linux_comm_truncation_still_matches_the_executable_name(self):
+        links = {
+            4300: ProcessLink("QtWebEngineProcess", 100.0, 431),
+            431: ProcessLink("QtWebEngineProcess", 90.0, 430),
+            430: ProcessLink("Notes", 80.0, 1),
+        }
+        ancestry = resolve_ancestry(4300, "QtWebEngineProc", 100.0, links.get)
+        self.assertIsNotNone(ancestry)
+        self.assertEqual(ancestry.lines(), [
+            "Parent · QtWebEngineProcess [431]",
+            "Ancestor (2 hops) · Notes [430]",
+        ])
+        self.assertIsNone(resolve_ancestry(4300, "QtWebEngineProc", 100.0, {
+            4300: ProcessLink("NotesHelperProc", 100.0, 431),
+            431: ProcessLink("Notes", 90.0, 1),
+        }.get))
 
     def test_newer_parent_does_not_keep_a_stale_chain(self):
         links = {
