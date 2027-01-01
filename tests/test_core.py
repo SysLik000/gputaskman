@@ -3276,6 +3276,29 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn("models_complete", server_json)
         self.assertIn("slots=n/a/n/a", to_text(snap))
 
+    def test_text_report_shows_an_unknown_context_as_na(self):
+        # Only llama-server reports a server-wide context; a vision projector header has no context_length.
+        answers = {
+            "ollama": {"/api/ps": {"models": [{"name": "qwen3:14b", "context_length": 4096}]}},
+            "lmstudio": {"/api/v1/models": {"models": [{"key": "qwen3", "loaded_instances": [{"id": "qwen3"}]}]}},
+            "vllm": {"/v1/models": {"data": [{"id": "qwen3"}]}},
+            "foundry-local": {"/models/loaded": ["qwen3"]},
+        }
+        detail = ProcDetail(6, "llama-server.exe",
+                            models=[MappedModel("mmproj.gguf", 1000, 0, True, ["mapped"], kind="vision projector")])
+        for kind, replies in answers.items():
+            with self.subTest(kind=kind):
+                with patch("gputaskman.llm._get", side_effect=lambda url, *_, **__: replies.get(url[len("http://127.0.0.1:1"):])):
+                    server = probe_server(1, kind=kind if kind in ("vllm", "foundry-local") else None)
+                snap = snapshot()
+                with patch("gputaskman.llm.read_gguf", return_value=gguf("clip")):
+                    snap.procs[0].llm = build_view(detail, GiB, 0, server)
+                text = to_text(snap)
+                self.assertIn(f"server: {kind} http://127.0.0.1:1 ctx=n/a slots=n/a/n/a", text)
+                self.assertIn("ctx_train n/a]", text)
+                self.assertNotIn("None", text)
+                self.assertIsNone(to_dict(snap)["processes"][0]["llm"]["server"]["n_ctx"])
+
     def test_lmstudio_complete_singleton_can_correlate_one_mapped_model(self):
         response = {"models": [
             {"key": "qwen3", "type": "llm", "loaded_instances": [{"id": "qwen3"}]},
