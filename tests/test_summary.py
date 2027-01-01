@@ -91,6 +91,20 @@ class SummaryTests(unittest.TestCase):
         self.assertRegex(text, r"wsl\s+n/a\s+5\.0%")
         self.assertNotIn("COMPRESSED", text)  # no swapped readings: the column stays out
 
+    def test_explicitly_unattributed_vram_bytes_are_not_counted_or_summed(self):
+        unattributed = {**proc("llama", 2 * GiB, 25), "vram_attributed": False}
+        attributed = {**proc("llama", GiB, 10), "vram_attributed": True}
+        unattributed_only = {**proc("worker", 3 * GiB, 5), "vram_attributed": False}
+        legacy = proc("legacy", GiB, 1)  # older snapshots without vram_attributed still count
+        samples = [snap(0, [unattributed, attributed, unattributed_only, legacy])]
+        procs = summarize(samples)["runs"][0]["processes"]
+        by = {(p["host"], p["name"]): p for p in procs}
+        self.assertEqual(by[(None, "llama")]["peak_vram_bytes"], GiB)
+        self.assertIsNone(by[(None, "worker")]["peak_vram_bytes"])
+        self.assertEqual(by[(None, "legacy")]["peak_vram_bytes"], GiB)
+        text = to_text(summarize(samples))
+        self.assertRegex(text, r"worker\s+n/a\s+5\.0%")
+
     def test_compressed_graphics_peaks_on_its_own_and_a_missing_value_stays_unknown(self):
         samples = [snap(0, [proc("app", GiB, 10, swapped=512 * MiB), proc("app", GiB, 5, swapped=0),
                             proc("blank", GiB, 1, swapped=None), proc("bad", 0, 0, swapped=True),

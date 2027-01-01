@@ -227,7 +227,7 @@ def _processes(run: list[dict]) -> list[dict]:
             name = raw_name if isinstance(raw_name, str) and raw_name else "?"
             key = (host, name)
             keys.add(key)
-            if (v := _number(p.get("vram_bytes"))) is not None:
+            if p.get("vram_attributed") is not False and (v := _number(p.get("vram_bytes"))) is not None:
                 _add_finite(v_sample, key, v)
             if (c := _number(p.get("graphics_swapped_bytes"))) is not None:
                 _add_finite(c_sample, key, c)
