@@ -891,6 +891,8 @@ All GPUs or one original slot. `g` cycles All GPUs and each GPU in turn, then ba
 change only the display, without restarting or dropping history.
 The GPU column keeps the session slot numbers. The dropdown is hidden for single-GPU and
 `--gpu N` sessions, whose layouts are unchanged.
+In a multi-GPU WSL session, Linux rows have no verified device. All GPUs lists them once
+with `?`; choosing one GPU hides them and shows a notice below the process table.
 Memory totals and histories stay separate per device; model files and runtime buffer logs
 can span devices and do not prove per-device model placement. Discovery's 150 ms scan budget
 is divided across GPUs, though each GPU has its own counter and telemetry queries.

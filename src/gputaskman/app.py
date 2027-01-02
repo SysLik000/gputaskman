@@ -335,6 +335,7 @@ class GpuTaskManager(App):
     #charts { height: auto; }
     #chart-note { height: auto; color: $text-muted; }
     #procs { height: 1fr; min-height: 4; }
+    #procs.wsl-hidden { border-bottom: solid $warning; }
     #inspector-scroll { height: auto; max-height: 30%; overflow-y: auto; border: round $secondary; padding: 0 1; }
     """
     BINDINGS = [
@@ -520,24 +521,6 @@ class GpuTaskManager(App):
             rows = self._sorted_rows(rows, sample)
         return rows
 
-    def _selection_visible(self) -> bool:
-        key = self.selected_key
-        if key is None:
-            return False
-        if key.startswith("~summary-"):
-            try:
-                index = int(key.split("-")[2])
-            except (IndexError, ValueError):
-                return False
-            return any(slot == index for slot, _ in self._visible_gpus())
-        return any(row.key == key for row in self._visible_process_rows())
-
-    def _ensure_visible_selection(self) -> None:
-        if self._selection_visible():
-            return
-        rows = self._visible_process_rows()
-        self.selected_key = rows[0].key if rows else None
-
     def set_focused_gpu(self, index: int | None) -> None:
         if index is not None and (not self._session_multi() or not 0 <= index < len(self.snapshots)):
             index = None
@@ -546,7 +529,6 @@ class GpuTaskManager(App):
             return
         visible = self._visible_gpus()
         self.snap = visible[0][1]
-        self._ensure_visible_selection()
         self.render_dashboard()
         self.render_table(self.snap)
         self.render_inspector()
@@ -784,8 +766,6 @@ class GpuTaskManager(App):
             if llm:
                 self.selected_key = llm.key
             self._auto_selected = True
-        elif self.selected_key is not None and self.focused_gpu is not None:
-            self._ensure_visible_selection()
         self.render_dashboard()
         self.render_table(self.snap)
         self.render_inspector()
@@ -1260,19 +1240,19 @@ class GpuTaskManager(App):
         process = t.columns["Process"]
         process.content_width = max(process.content_width if saved_scroll_x else 0,
                                     *(cell.cell_len for cell in (process.label, *t.get_column("Process"))))
-        if keep is not None:
-            try:
-                t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
-            except Exception:
-                pass
+        if keep is not None and keep in t.rows:
+            t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
+        elif multi:
+            self.selected_key = rows[0].key if rows else None
         if saved_scroll_x:
             # DataTable.clear() resets the horizontal scroll; keep a narrow/zoomed view in place.
             t.scroll_to(x=min(saved_scroll_x, float(t.max_scroll_x)), y=None, animate=False, force=True)
         subtitle = f"sort: {self.sorts[self.sort_idx][0]}  ·  {'all' if self.show_all else 'top'} processes"
         if self.focused_gpu is not None and multi:
             subtitle += f"  ·  GPU {self.focused_gpu}"
+        t.set_class(omitted_wsl, "wsl-hidden")
         if omitted_wsl:
-            subtitle += "  ·  Linux rows with unknown GPU hidden"
+            subtitle = f"Linux rows with unknown GPU hidden  ·  GPU {self.focused_gpu}"
         t.border_subtitle = subtitle
         if s.backend == "wsl" and not any(not r.host for r in s.procs):
             t.border_subtitle = WSL_EMPTY
@@ -1472,16 +1452,10 @@ class GpuTaskManager(App):
         if self.is_running and event.row_key is not None and event.row_key.value is not None:
             key = str(event.row_key.value)
             table = next(iter(self.query("#procs")), None)
-            if isinstance(table, DataTable):
-                try:
-                    table.get_row_index(key)
-                except Exception:
-                    return
-            previous = self.selected_key
-            self.selected_key = key
-            if not key.startswith("~summary-") and not self._selection_visible():
-                self.selected_key = previous
+            # A queued highlight may belong to the previous GPU view.
+            if not isinstance(table, DataTable) or key not in table.rows:
                 return
+            self.selected_key = key
             self.render_inspector()
 
     def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:

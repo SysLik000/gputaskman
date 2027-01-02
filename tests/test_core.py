@@ -4062,6 +4062,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.selected_key, "1:42")
                 self.assertEqual(list(app._histories[0]["util"]), [10, 20])
                 self.assertEqual(list(app._histories[1]["util"]), [80, 90])
+                table.move_cursor(row=table.get_row_index("~summary-1-0"))
+                await pilot.pause()
+                app.apply_all([first, second])
+                await pilot.pause()
+                self.assertEqual(app.selected_key, "~summary-1-0")
+                self.assertEqual(table.cursor_row, table.get_row_index("~summary-1-0"))
                 await pilot.press("g")
                 await pilot.pause()
                 device = self.device_text(app)
@@ -4074,8 +4080,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(table.get_cell("0:42", "VRAM").plain, "2.00 GB")
                 self.assertEqual(table.get_cell("1:42", "VRAM").plain, "3.00 GB")
                 self.assertTrue({"0:42", "1:42", "0:10", "1:20"} <= keys)
-                self.assertEqual(list(app._histories[0]["util"]), [10, 20])
-                self.assertEqual(list(app._histories[1]["util"]), [80, 90])
+                self.assertEqual(list(app._histories[0]["util"]), [10, 20, 20])
+                self.assertEqual(list(app._histories[1]["util"]), [80, 90, 90])
+                self.assertEqual(app.selected_key, "~summary-1-0")
+                await pilot.press("g")
+                await pilot.pause()
+                self.assertEqual(app.selected_key, "0:42")
 
     async def test_gpu_selector_filters_the_dashboard_and_stays_in_sync_with_g(self):
         def row_keys(app):
@@ -4881,9 +4891,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("GPU", app.query_one("#procs").columns)
 
     async def test_gpu_filter_hides_wsl_linux_rows_without_claiming_a_device(self):
+        def painted():
+            return "".join(ET.fromstring(app.export_screenshot()).itertext()).replace("\xa0", " ")
+
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()
-            async with app.run_test(size=(140, 42)) as pilot:
+            async with app.run_test(size=(60, 42)) as pilot:
                 first, second = snapshot(), snapshot()
                 for snap in (first, second):
                     snap.backend = "wsl"
@@ -4901,11 +4914,13 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("0:20", keys)
                 self.assertIn("Linux rows with unknown GPU hidden", str(table.border_subtitle))
                 self.assertIn("GPU 0", str(table.border_subtitle))
+                self.assertIn("Linux rows with unknown GPU hidden", painted())
                 await pilot.press("g", "g")
                 await pilot.pause()
                 self.assertEqual(table.row_count, 2)
                 self.assertEqual(table.get_cell("0:10", "GPU").plain, "?")
                 self.assertNotIn("Linux rows with unknown GPU hidden", str(table.border_subtitle))
+                self.assertNotIn("Linux rows with unknown GPU hidden", painted())
 
     async def test_gpu_filter_preserves_selection_rules_pause_sort_and_charts(self):
         def tiny(pid, name):
