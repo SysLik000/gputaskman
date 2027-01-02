@@ -249,10 +249,15 @@ def parse_fdinfo(text: str) -> dict | None:
         has_local = any("local0" in key for key in fields)
         if fields["drm-driver"] == "i915" and not has_local:
             # An integrated GPU has no local0 region at all, so there is no shared-local0 to require:
-            # the gate needs only the system0 region the device has.
+            # system0 is the only mandatory base region.
             required_shared = ("drm-shared-system0",)
         else:
             required_shared = ("drm-shared-local0", "drm-shared-system0")
+        # Stolen regions are optional, but their resident bytes count below. If a
+        # region is present, a missing sharing counter must not imply private bytes.
+        for region in ("stolen-local0", "stolen-system0"):
+            if f"drm-resident-{region}" in fields or f"drm-total-{region}" in fields:
+                required_shared += (f"drm-shared-{region}",)
         return {
             "driver": fields["drm-driver"],
             "client_id": client_id,

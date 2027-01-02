@@ -1778,6 +1778,13 @@ class IntelFdinfoTests(unittest.TestCase):
         self.assertIn("drm-resident-local0", text)
         self.assertIsNone(drm.parse_fdinfo(text)["shared"])
 
+    def test_i915_missing_shared_counter_for_reported_stolen_region(self):
+        for sample, region in ((I915_FDINFO, "stolen-local0"), (I915_IGPU_FDINFO, "stolen-system0")):
+            with self.subTest(region=region):
+                text = "\n".join(line for line in sample.splitlines() if not line.startswith(f"drm-shared-{region}:"))
+                self.assertIn(f"drm-resident-{region}:", text)
+                self.assertIsNone(drm.parse_fdinfo(text)["shared"])
+
     def test_i915_without_engine_lines_has_unknown_load(self):
         info = drm.parse_fdinfo(I915_GEN7_FDINFO)
         self.assertIsNone(info["engines"])  # unknown, not an empty (zero) load
