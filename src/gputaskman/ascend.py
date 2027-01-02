@@ -109,7 +109,7 @@ def parse_info(text: str) -> list[dict]:
         # A tail-shaped row (chip and device ids, then a PCI-like cell) is never a head, even when its
         # bus is malformed: head rows carry a health word in the second cell.
         elif (re.match(r"^([0-9]+)\s+(\S+)$", cells[0]) and not _PCI_BUS_RE.fullmatch(cells[1])
-              and not (re.fullmatch(r"[0-9]+\s+[0-9]+", cells[0]) and ":" in cells[1])):
+              and not (re.fullmatch(r"\d+\s+\d+", cells[0]) and ":" in cells[1])):
             head = cells
     return chips
 
@@ -139,7 +139,8 @@ def parse_proc_mem(text: str) -> list[tuple[int, str, int]]:
     """`npu-smi info -t proc-mem` rows -> (pid, name, bytes)."""
     out = []
     for m in re.finditer(
-            r"Process id:\s*([0-9]{1,9})(?![0-9])\s+Process name:\s*(\S+)\s+Process memory\((B|MB)\):\s*([0-9]{1,20})(?![0-9])", text):
+            r"Process id:\s*([0-9]{1,9})\s+Process name:\s*(\S+)\s+"
+            r"Process memory\((B|MB)\):\s*([0-9]{1,20})(?=\s|$)", text):
         size = int(m.group(4)) * (_MB if m.group(3) == "MB" else 1)
         if size >= (1 << 64):
             raise ValueError("unrecognized npu-smi process output")

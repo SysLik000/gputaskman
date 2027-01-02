@@ -128,6 +128,8 @@ class AscendTests(unittest.TestCase):
         for bad in (
             "Process id:٧ Process name:worker Process memory(MB):10",
             "Process id:7 Process name:worker Process memory(MB):\u00b2",
+            "Process id:7 Process name:worker Process memory(B):12\u0667",
+            "Process id:7 Process name:worker Process memory(MB):1.5",
             "Process id:7 Process name:worker Process memory(MB):" + "9" * 5000,
             "Process id:7 Process name:worker Process memory(MB):" + str(1 << 60),
             "Process id:1234567890 Process name:worker Process memory(MB):10",
@@ -141,6 +143,7 @@ class AscendTests(unittest.TestCase):
         text = (
             "| 0 310P3 | OK | NA 45 0 / 0 |\n"
             "| ٠ 310P3 | OK | NA 45 0 / 0 |\n"
+            "| 1 \u0667 | 0000:0a:00.z | 3 12 / 100 |\n"
             "| 0 0 | 0000:0b:00.0 | 0 24 / 100 |\n"
         )
         (row,) = ascend.parse_info(text)
