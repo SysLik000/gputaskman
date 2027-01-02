@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -19,11 +22,11 @@ from gputaskman.dxgi import Adapter
 from gputaskman.nvml import NvDevice
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector
-from gputaskman.report import to_json_dict
+from gputaskman.report import to_json_dict, to_text
 from gputaskman.webview import ProcessLink
 from gputaskman.chromium import (read_linux_process_link, read_macos_process_link, read_unix_process_link,
                                 resolve_ancestry)
-from gputaskman.wslhost import _SCRIPT, parse_line
+from gputaskman.wslhost import _LINK_SCRIPT, parse_line
 
 GiB = 1 << 30
 MiB = 1 << 20
@@ -64,7 +67,6 @@ def collector(backend, processes, sizes, *, host=None, adapter=None):
         procs = {pid: ProcGpu(attributed=False) for pid in sizes}
         c.counters.sample.side_effect = lambda: ({key: procs}, {key: AdapterGpu(dedicated=USED, shared=0)})
         c._host_luid = None
-        c._host_links = {}
         c._host_restarted = time.time()
         c.tracker = None
         c._own_start = time.time()
@@ -183,6 +185,9 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("VRAM 412 MB", text)
         self.assertIn("Parent · msedgewebview2.exe [2000]", text)
         self.assertIn("Ancestor (2 hops) · WhatsApp.exe [1000]", text)
+        with_labels = to_json_dict(snap), to_text(snap)
+        row.chromium_ancestry = None
+        self.assertEqual((to_json_dict(snap), to_text(snap)), with_labels)
 
     async def test_cefsharp_uses_os_parent_not_a_misleading_999_argument(self):
         processes = {4200: detail(4200, "CefSharp.BrowserSubprocess.exe", CEF, "--type=gpu-process",
@@ -360,6 +365,14 @@ class ChromiumAncestryUiTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AncestryGuardTests(unittest.TestCase):
+    def test_another_runtime_at_the_same_pid_is_not_the_same_process(self):
+        links = {
+            3000: ProcessLink("electron.exe", 100.0, 2000),
+            2000: ProcessLink("Notes.exe", 90.0, 1),
+        }
+        self.assertIsNone(resolve_ancestry(3000, "msedgewebview2.exe", 100.0, links.get))
+        self.assertIsNone(resolve_ancestry(3000, "electron.exe", float("nan"), links.get))
+
     def test_start_time_mismatch_gives_no_ancestry(self):
         links = {
             3000: ProcessLink("msedgewebview2.exe", 50.0, 2000),
@@ -380,7 +393,8 @@ class AncestryGuardTests(unittest.TestCase):
             431: ProcessLink("QtWebEngineProcess", 90.0, 430),
             430: ProcessLink("Notes", 80.0, 1),
         }
-        ancestry = resolve_ancestry(4300, "QtWebEngineProc", 100.0, links.get)
+        self.assertIsNone(resolve_ancestry(4300, "QtWebEngineProc", 100.0, links.get))
+        ancestry = resolve_ancestry(4300, "QtWebEngineProc", 100.0, links.get, linux_comm=True)
         self.assertIsNotNone(ancestry)
         self.assertEqual(ancestry.lines(), [
             "Parent · QtWebEngineProcess [431]",
@@ -389,7 +403,7 @@ class AncestryGuardTests(unittest.TestCase):
         self.assertIsNone(resolve_ancestry(4300, "QtWebEngineProc", 100.0, {
             4300: ProcessLink("NotesHelperProc", 100.0, 431),
             431: ProcessLink("Notes", 90.0, 1),
-        }.get))
+        }.get, linux_comm=True))
 
     def test_newer_parent_does_not_keep_a_stale_chain(self):
         links = {
@@ -419,12 +433,41 @@ class AncestryGuardTests(unittest.TestCase):
 
 
 class HostProducerTests(unittest.TestCase):
-    def test_host_script_emits_verified_process_links(self):
-        self.assertIn("GtmProc", _SCRIPT)
-        self.assertIn("OpenProcess(0x1000", _SCRIPT)
-        self.assertIn("GetProcessTimes", _SCRIPT)
-        self.assertIn("QueryFullProcessImageNameW", _SCRIPT)
-        self.assertIn('"p":', _SCRIPT)
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell host")
+    def test_host_opens_only_gpu_runtime_chains_and_survives_disappearing_processes(self):
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+public static class GtmProc {
+    public static string Reads = "";
+    public static object[] Read(int pid, long sampled) {
+        Reads += pid + ",";
+        switch (pid) {
+            case 11: return null;
+            case 12: throw new System.InvalidOperationException();
+            case 13: return new object[] {"electron.exe", 100.0, 21};
+            case 14: return new object[] {"msedgewebview2.exe", 100.0, 22};
+            case 21: return new object[] {"Newer.exe", 101.0, 31};
+            case 22: return new object[] {"Notes.exe", 90.0, 32};
+            default: throw new System.ArgumentException();
+        }
+    }
+}
+'@
+""" + _LINK_SCRIPT + r"""
+$names = @{'10'='other'; '11'='electron'; '12'='electron'; '13'='electron';
+           '14'='msedgewebview2'; '15'='QtWebEngineProcess'}
+$links = Get-GtmLinks @('10','11','12','13','14') $names 1
+[Console]::WriteLine([GtmProc]::Reads)
+[Console]::WriteLine(($links | ConvertTo-Json -Compress))
+"""
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        output = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                                capture_output=True, check=True, timeout=30, text=True).stdout
+        reads, links = output.splitlines()
+        self.assertEqual(reads, "11,12,13,21,14,22,")
+        self.assertEqual({pid: link[2] for pid, link in json.loads(links).items()},
+                         {"13": 0, "14": 22, "22": 0})
 
     def test_parse_line_keeps_verified_links_and_drops_bad_ones(self):
         sample = parse_line(json.dumps({
@@ -435,19 +478,34 @@ class HostProducerTests(unittest.TestCase):
                 "1": ["bad", True, 0],
                 "2": ["missing"],
                 "3": ["zero", 0, 0],
+                "4": ["fractional", 10, 2000.5],
+                "5": ["bad parent", 10, float("inf")],
+                "6": "a12",
+                "7": ["bad time", 10 ** 400, 0],
             },
         }), now=1.0)
         self.assertEqual(sample.links[3000].name, "msedgewebview2.exe")
         self.assertEqual(sample.links[3000].parent, 2000)
         self.assertEqual(sample.links[2000].name, "WhatsApp.exe")
-        self.assertNotIn(1, sample.links)
-        self.assertNotIn(2, sample.links)
-        self.assertNotIn(3, sample.links)
+        self.assertEqual(set(sample.links), {3000, 2000})
         older = parse_line(json.dumps({"s": [], "n": {}}), now=1.0)
         self.assertEqual(older.links, {})
 
 
 class UnixReaderTests(unittest.TestCase):
+    def test_procfs_identity_must_survive_the_executable_lookup(self):
+        def stat(start):
+            return io.StringIO(f"42 (Notes (GPU)) S 7 " + "0 " * 17 + str(start))
+
+        with patch("builtins.open", side_effect=[stat(100), stat(101)]), \
+                patch("os.readlink", return_value="/bin/electron"), \
+                patch("gputaskman.chromium._linux_created", return_value=100.0):
+            self.assertIsNone(read_linux_process_link(42))
+
+    def test_missing_libproc_omits_ancestry(self):
+        with patch("gputaskman.chromium._macos_libproc", side_effect=OSError):
+            self.assertIsNone(read_macos_process_link(42))
+
     def test_macos_reader_pins_libproc_identity_for_this_process(self):
         if sys.platform != "darwin":
             self.skipTest("libproc is the macOS reader")

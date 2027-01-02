@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from .procinfo import ProcDetail
-from .webview import NOT_HOSTS, ProcessLink
+from .webview import NOT_HOSTS, SAME_START_SECS, ProcessLink
 
 MAX_HOPS = 4
-SAME_START_SECS = 0.001
 RUNTIME_NAMES = frozenset({
     "msedgewebview2.exe", "cefsharp.browsersubprocess.exe", "qtwebengineprocess", "qtwebengineprocess.exe",
     "electron", "electron.exe",
@@ -37,17 +37,13 @@ class ChromiumAncestry:
         return out
 
 
-def _fold(name: str) -> str:
-    return name.casefold()
-
-
 def is_runtime(name: str) -> bool:
-    folded = _fold(name)
+    folded = name.casefold()
     return folded in RUNTIME_NAMES or folded.endswith(" helper (gpu)") or folded.endswith(" helper")
 
 
 def is_stop(name: str) -> bool:
-    folded = _fold(name)
+    folded = name.casefold()
     return folded in NOT_HOSTS or folded in {"system", "memcompression", "idle"}
 
 
@@ -58,17 +54,15 @@ def eligible(detail: ProcDetail, name: str) -> bool:
 
 
 def resolve_ancestry(pid: int, name: str, created: float,
-                     read_link: Callable[[int], ProcessLink | None]) -> ChromiumAncestry | None:
-    child = read_link(pid)
-    if child is None or not child.name:
+                     read_link: Callable[[int], ProcessLink | None], *,
+                     linux_comm: bool = False) -> ChromiumAncestry | None:
+    if not name or not created or not math.isfinite(created) or created <= 0:
         return None
-    if name and _fold(child.name) != _fold(name) and not (is_runtime(child.name) and is_runtime(name)):
-        stripped = name[:-4] if name.casefold().endswith(".exe") else name
-        truncated = len(name) == 15 and _fold(child.name).startswith(_fold(name))
-        if (not truncated and _fold(child.name) != _fold(stripped)
-                and _fold(child.name) + ".exe" != _fold(name)):
-            return None
-    if not created or not child.created or abs(child.created - created) > SAME_START_SECS:
+    child = read_link(pid)
+    if (child is None or not child.name or not math.isfinite(child.created) or child.created <= 0
+            or abs(child.created - created) > SAME_START_SECS):
+        return None
+    if child.name.casefold() != name.casefold() and not (linux_comm and len(name) == 15 and child.name.startswith(name)):
         return None
     hops = []
     seen = {pid}
@@ -79,7 +73,8 @@ def resolve_ancestry(pid: int, name: str, created: float,
             break
         seen.add(parent_pid)
         parent = read_link(parent_pid)
-        if parent is None or not parent.name or not parent.created or parent.created > current.created:
+        if (parent is None or not parent.name or not parent.name.isprintable()
+                or not 0 < parent.created <= current.created):
             break
         hops.append((hop, parent.name, parent_pid))
         if is_stop(parent.name) or not is_runtime(parent.name):
@@ -88,21 +83,14 @@ def resolve_ancestry(pid: int, name: str, created: float,
     return ChromiumAncestry(tuple(hops)) if hops else None
 
 
-def host_reader(links: dict[int, ProcessLink]) -> Callable[[int], ProcessLink | None]:
-    bound = dict(links)
-
-    def read(pid: int) -> ProcessLink | None:
-        return bound.get(pid)
-
-    return read
-
-
-def _linux_stat(pid: int) -> tuple[int, int, str] | None:
+def _linux_stat(pid: int) -> tuple[int, str, str] | None:
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
             data = fh.read()
-        body = data.rsplit(")", 1)[1].split()
-        return int(data.split("(", 1)[0]), int(body[1]), body[19]
+        head, fields = data.rsplit(")", 1)
+        number, comm = head.split("(", 1)
+        body = fields.split()
+        return (int(body[1]), body[19], comm) if int(number) == pid else None
     except (OSError, IndexError, ValueError):
         return None
 
@@ -120,7 +108,7 @@ def _linux_created(start_ticks: str) -> float | None:
         with open("/proc/stat", encoding="ascii") as fh:
             boot = next(int(line.split()[1]) for line in fh if line.startswith("btime "))
         return boot + int(start_ticks) / ticks
-    except (OSError, StopIteration, ValueError, ZeroDivisionError):
+    except (OSError, IndexError, StopIteration, ValueError, ZeroDivisionError):
         return None
 
 
@@ -128,24 +116,14 @@ def read_linux_process_link(pid: int) -> ProcessLink | None:
     if pid <= 0:
         return None
     first = _linux_stat(pid)
-    if first is None or first[0] != pid:
+    if first is None:
         return None
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
-            data = fh.read()
-        comm = data.split("(", 1)[1].rsplit(")", 1)[0]
-        mid = data.rsplit(")", 1)[1].split()
-        if int(data.split("(", 1)[0]) != pid or mid[19] != first[2] or int(mid[1]) != first[1]:
-            return None
-    except (OSError, IndexError, ValueError):
-        return None
+    parent, start_ticks, comm = first
     name = _linux_name(pid, comm)
-    created = _linux_created(first[2])
-    second = _linux_stat(pid)
-    if (second is None or second[0] != pid or second[2] != first[2] or second[1] != first[1]
-            or not name or created is None or created <= 0):
+    created = _linux_created(start_ticks)
+    if not name or created is None or created <= 0 or _linux_stat(pid) != first:
         return None
-    return ProcessLink(name, created, first[1])
+    return ProcessLink(name, created, parent)
 
 
 class _ProcBsdInfo(ctypes.Structure):
@@ -178,7 +156,10 @@ def _macos_libproc():
 
 def _macos_bsd(pid: int) -> _ProcBsdInfo | None:
     info = _ProcBsdInfo()
-    lib = _macos_libproc()
+    try:
+        lib = _macos_libproc()
+    except (OSError, AttributeError):
+        return None
     if lib.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
         return None
     if info.pbi_pid != pid:

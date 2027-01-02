@@ -21,6 +21,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from .chromium import MAX_HOPS, RUNTIME_NAMES
 from .pdh import (
     ENGINE_UNAVAILABLE_REASON, _ADAPTER_RE, _ENGINE_RE, _PROC_RE, AdapterGpu, ProcGpu,
     _MemorySums, _norm_engine, luid_key, valid_engine_counter,
@@ -28,6 +29,38 @@ from .pdh import (
 from .webview import ProcessLink
 
 _POWERSHELL_FALLBACK = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
+# Windows host rows have names, not command lines. Start only at named runtimes in
+# this PDH sample; never send the process tree of every application into the guest.
+_LINK_SCRIPT = r"""
+$runtimes = @(__RUNTIMES__)
+function Get-GtmLinks($gpuPids, $names, $sampled) {
+  $links = @{}
+  foreach ($key in $gpuPids) {
+    $image = $names[$key] + '.exe'
+    if ($image -notin $runtimes) { continue }
+    $idKey = $key
+    $latest = [double]::PositiveInfinity
+    for ($hop = 0; $hop -le __HOPS__; $hop++) {
+      $link = $links[$idKey]
+      if (!$link) {
+        try { $link = [GtmProc]::Read([int]$idKey, $sampled) }
+        catch [System.Management.Automation.MethodInvocationException] { break }
+      }
+      if (!$link -or $link[1] -gt $latest -or ($hop -eq 0 -and $link[0] -ne $image)) { break }
+      $links[$idKey] = $link
+      if ($link[0] -notin $runtimes -or $link[2] -le 0) { break }
+      $latest = $link[1]
+      $idKey = [string]$link[2]
+    }
+  }
+  foreach ($link in $links.Values) {
+    if ($link[0] -notin $runtimes -or !$links.ContainsKey([string]$link[2])) { $link[2] = 0 }
+  }
+  return $links
+}
+""".replace("__RUNTIMES__", ", ".join(repr(n) for n in sorted(RUNTIME_NAMES) if n.endswith(".exe"))).replace(
+    "__HOPS__", str(MAX_HOPS))
 
 # PowerShell's Get-Counter resolves counters by instance *name*. vmwp.exe has one instance per guest GPU
 # context, all with the same name, so Get-Counter reads the wrong one (or one twice) whenever contexts come
@@ -61,7 +94,7 @@ public static class GtmProc {
     static extern bool QueryFullProcessImageNameW(IntPtr handle, int flags, StringBuilder path, ref int size);
     [DllImport("ntdll.dll")]
     static extern int NtQueryInformationProcess(IntPtr handle, int kind, ref BasicInformation info, int size, IntPtr needed);
-    public static object[] Read(int pid) {
+    public static object[] Read(int pid, long sampled) {
         IntPtr handle = OpenProcess(0x1000, false, pid);
         if (handle == IntPtr.Zero) return null;
         try {
@@ -70,6 +103,7 @@ public static class GtmProc {
             if (info.exit_status != 0x103 || info.pid.ToUInt64() != (ulong)pid) return null;
             long created, exited, system, user;
             if (!GetProcessTimes(handle, out created, out exited, out system, out user)) return null;
+            if (created > sampled || exited != 0 || info.parent.ToUInt64() > int.MaxValue) return null;
             int size = 32768;
             StringBuilder path = new StringBuilder(size);
             if (!QueryFullProcessImageNameW(handle, 0, path, ref size) || size <= 0) return null;
@@ -83,6 +117,8 @@ public static class GtmProc {
     }
 }
 public static class GtmPdh {
+    public static readonly System.Collections.Generic.HashSet<string> GpuPids =
+        new System.Collections.Generic.HashSet<string>();
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
     static extern uint PdhOpenQueryW(string source, IntPtr user, out IntPtr query);
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
@@ -102,6 +138,7 @@ public static class GtmPdh {
         PdhCollectQueryData(query);
     }
     public static string Sample() {
+        GpuPids.Clear();
         PdhCollectQueryData(query);
         var sb = new StringBuilder("[");
         bool first = true;
@@ -125,6 +162,11 @@ public static class GtmPdh {
                     IntPtr ptr = Marshal.ReadIntPtr(item);
                     if (ptr == IntPtr.Zero) continue;
                     string name = Marshal.PtrToStringUni(ptr).Replace("\\", "\\\\").Replace("\"", "\\\"");
+                    if (name.StartsWith("pid_", StringComparison.OrdinalIgnoreCase)) {
+                        int end = name.IndexOf('_', 4), pid;
+                        if (end > 4 && int.TryParse(name.Substring(4, end - 4), out pid) && pid > 0)
+                            GpuPids.Add(pid.ToString());
+                    }
                     if (!first) sb.Append(',');
                     first = false;
                     sb.Append("[\"").Append(keys[i]).Append("\",\"").Append(name).Append("\",").Append(value.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(']');
@@ -135,6 +177,7 @@ public static class GtmPdh {
     }
 }
 '@
+""" + _LINK_SCRIPT + r"""
 [GtmPdh]::Open(
   @('\GPU Process Memory(*)\Local Usage', '\GPU Process Memory(*)\Non Local Usage',
     '\GPU Process Memory(*)\Total Committed', '\GPU Engine(*)\Utilization Percentage',
@@ -142,14 +185,14 @@ public static class GtmPdh {
   @('local usage', 'non local usage', 'total committed', 'utilization percentage', 'dedicated usage', 'shared usage'))
 while ($true) {
   Start-Sleep -Milliseconds 1000
+  $sampled = [DateTime]::UtcNow.ToFileTimeUtc()
   $s = [GtmPdh]::Sample()
   $names = @{}
-  $links = @{}
   foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
-    $names[[string]$p.Id] = $p.ProcessName
-    $link = [GtmProc]::Read([int]$p.Id)
-    if ($link) { $links[[string]$p.Id] = $link }
+    try { $names[[string]$p.Id] = $p.ProcessName }
+    catch [System.InvalidOperationException], [System.ComponentModel.Win32Exception] { continue }
   }
+  $links = Get-GtmLinks ([GtmPdh]::GpuPids) $names $sampled
   $n = if ($names.Count) { $names | ConvertTo-Json -Compress } else { '{}' }
   $pjson = if ($links.Count) { $links | ConvertTo-Json -Compress } else { '{}' }
   [Console]::Out.WriteLine('{"s":' + $s + ',"n":' + $n + ',"p":' + $pjson + '}')
@@ -186,11 +229,11 @@ class HostSample:
     procs: dict[int, dict[int, ProcGpu]] = field(default_factory=dict)  # {host luid: {host pid: ProcGpu}}
     adapters: dict[int, AdapterGpu] = field(default_factory=dict)  # {host luid: AdapterGpu}
     names: dict[int, str] = field(default_factory=dict)  # {host pid: process name without .exe}
-    links: dict[int, ProcessLink] = field(default_factory=dict)
     # {host luid: {host pid: [Local Usage per instance]}}. vmwp.exe has one instance per guest GPU context
     # (roughly one per Linux process using the GPU), all with the same name: sizes without owners.
     # None marks an invalid Local Usage instance. An absent PID has no contexts on this adapter.
     contexts: dict[int, dict[int, list[float] | None]] = field(default_factory=dict)
+    links: dict[int, ProcessLink] = field(default_factory=dict)  # GPU runtime chains from this sample only
 
 
 def parse_line(line: str, now: float | None = None) -> HostSample | None:
@@ -261,18 +304,18 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
             continue
     links = data.get("p")
     for pid, link in (links.items() if isinstance(links, dict) else ()):
+        if not isinstance(link, list) or len(link) != 3:
+            continue
+        name, created, parent = link
+        if (not isinstance(name, str) or not name or not name.isprintable()
+                or not _is_finite_number(created) or created <= 0
+                or type(parent) is not int or parent < 0):
+            continue
         try:
-            name, created, parent = link
-        except (TypeError, ValueError):
+            key = int(pid)
+        except ValueError:
             continue
-        if isinstance(created, bool) or isinstance(parent, bool) or isinstance(pid, bool):
-            continue
-        try:
-            created, parent, key = float(created), int(parent), int(pid)
-        except (TypeError, ValueError):
-            continue
-        if (not isinstance(name, str) or not name or not math.isfinite(created) or created <= 0
-                or parent < 0 or key <= 0):
+        if key <= 0 or str(key) != pid:
             continue
         sample.links[key] = ProcessLink(name, created, parent)
     sample.procs, sample.adapters = dict(procs), dict(adapters)

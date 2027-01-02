@@ -26,7 +26,7 @@ from .pdh import ENGINE_UNAVAILABLE_REASON, ProcGpu
 from .procinfo import AI_KINDS, ProcDetail, ProcInspector, VllmRole, classify, socket_hosts
 from .tcc import TccAdapter, TccCounters, _pci_identity, tcc_adapters
 from .telemetry import DeviceTelemetry
-from .chromium import (ChromiumAncestry, eligible as chromium_eligible, host_reader,
+from .chromium import (ChromiumAncestry, eligible as chromium_eligible,
                       read_unix_process_link, resolve_ancestry)
 from .webview import WebViewHost, read_process_link, resolve_webview_host
 
@@ -371,7 +371,6 @@ class Collector:
             else:
                 self.host = HostStream()
         self._host_luid: int | None = None  # host adapter for this GPU, matched once and kept
-        self._host_links: dict = {}
         self.tracker = ContextTracker(self_pid=os.getpid()) if self.host is not None else None
         self._own_start = time.time()  # our NVML context is created now, not when the process started
         self._host_restarted = time.time()
@@ -440,7 +439,6 @@ class Collector:
         return candidates if len(candidates) == 1 else []
 
     def sample(self) -> Snapshot:
-        self._host_links = {}
         per_luid, adapters = self.counters.sample()
         luid = self.adapter.luid if self.adapter else (next(iter(per_luid), 0))
         procs = per_luid.get(luid, {})
@@ -745,36 +743,16 @@ class Collector:
                 row.llm.notes.append("Parent-process API locked (401). Parent probes never send the worker's "
                                      "API key; parent server details are skipped.")
 
-        read_link = cache(read_process_link) if BACKEND == "wddm" else None
-        if BACKEND == "wddm":
-            self._add_webview_hosts(local_rows, read_link)
-        self._add_chromium_ancestry(snap, read_link, host_reader(self._host_links))
+        # Share verified links only within this sample and this PID namespace.
+        read_link = cache(read_process_link if BACKEND == "wddm" else read_unix_process_link)
+        for row in local_rows:
+            if BACKEND == "wddm":
+                row.webview_host = resolve_webview_host(row.detail, read_link)
+            if chromium_eligible(row.detail, row.name):
+                row.chromium_ancestry = resolve_ancestry(
+                    row.pid, row.name, row.detail.create_time, read_link, linux_comm=BACKEND in ("nvml", "wsl"))
         self.inspector.prune(set(procs))
         return snap
-
-    @staticmethod
-    def _add_webview_hosts(rows: list[ProcRow], read_link) -> None:
-        """Resolved again for every sample, so a hint never outlives its evidence. Rows share its lookups."""
-        for row in rows:
-            row.webview_host = resolve_webview_host(row.detail, read_link)
-
-    def _add_chromium_ancestry(self, snap: Snapshot, windows_link, host_link) -> None:
-        unix_link = cache(read_unix_process_link)
-        for row in snap.procs:
-            if row.origin == "nvml" or not chromium_eligible(row.detail, row.name):
-                continue
-            created = row.detail.create_time
-            if row.host and row.origin == "windows":
-                reader = host_link
-                link = self._host_links.get(row.pid)
-                created = link.created if link is not None else 0.0
-            elif row.host:
-                continue
-            elif BACKEND == "wddm":
-                reader = windows_link
-            else:
-                reader = unix_link
-            row.chromium_ancestry = resolve_ancestry(row.pid, row.name, created, reader)
 
     def _scan_numa(self, rows: list[ProcRow], deep_pids: set[int], topology: C2CTopology,
                    now: float, deadline: float | None) -> None:
@@ -879,11 +857,9 @@ class Collector:
             self.host = HostStream()
             self._host_restarted = time.time()
         hs = self.host.latest()
-        self._host_links = {}
         if hs is None:
             snap.host_status = "starting" if self.host.status in ("starting", "ok") else self.host.status
             return
-        self._host_links = dict(hs.links)
         # Match the host adapter once: NVML is read now while the host sample can be a second old, so
         # re-matching every refresh fails whenever memory moves fast (a model loading) and the rows flicker.
         luid = self._host_luid if self._host_luid in hs.adapters else match_adapter(hs, snap.vram_used)
@@ -920,7 +896,11 @@ class Collector:
             else:
                 name = raw if raw in ("System", "Idle", "?") or raw.lower().endswith(".exe") else f"{raw}.exe"
                 kind = "kernel" if pid == 4 else classify(ProcDetail(pid, name), g.engines)
-            host_rows.append(ProcRow(pid, name, kind, g, ProcDetail(pid, name), host=True, origin="windows"))
+            row = ProcRow(pid, name, kind, g, ProcDetail(pid, name), host=True, origin="windows")
+            link = hs.links.get(pid)
+            if link is not None and chromium_eligible(row.detail, name):
+                row.chromium_ancestry = resolve_ancestry(pid, name, link.created, hs.links.get)
+            host_rows.append(row)
         # Largest first; Linux rows sit right under the WSL VM row, whose total they share.
         host_rows.sort(key=lambda r: -r.gpu.dedicated)
         at = next((i + 1 for i, r in enumerate(host_rows) if r.kind == "wsl-vm"), 0)

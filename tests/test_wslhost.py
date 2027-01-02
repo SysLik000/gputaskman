@@ -503,7 +503,6 @@ class HostRowTests(unittest.TestCase):
         c = Collector.__new__(Collector)  # only _add_host_rows is exercised
         c.host = stream
         c._host_luid = None
-        c._host_links = {}
         c._host_restarted = time.time()
         c.tracker = ContextTracker(path=os.path.join(self.tmp.name, "ctx.json"), boot_id="boot", self_pid=os.getpid())
         c._own_start = time.time()
