@@ -23,6 +23,40 @@ def _valid_bytes(v) -> int | None:
     return int(v)
 
 
+def _valid_pct(v) -> int | float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        if not math.isfinite(v) or v < 0 or v > 100:
+            return None
+    except OverflowError:
+        return None
+    return v
+
+
+def _valid_pstate(v) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 15:
+        return None
+    return v
+
+
+def _valid_pos_int(v) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v >= (1 << 32) - 1:
+        return None
+    return v
+
+
+def _valid_watts(mw) -> float | None:
+    if isinstance(mw, bool) or not isinstance(mw, (int, float)):
+        return None
+    try:
+        if not math.isfinite(mw) or mw < 0 or mw >= (1 << 32) - 1:
+            return None
+    except OverflowError:
+        return None
+    return mw / 1000
+
+
 def format_metric(value: float | int | None, spec: str = "", unit: str = "") -> str:
     """Format a device metric for display. Values with no explicit format spec render as integers: NVML
     utilization is already integer, and Intel's PMU-derived utilization (a float) shows as '98%' rather
@@ -159,26 +193,25 @@ class Nvml:
                 d.mem_free = _valid_bytes(getattr(mem, "free", None))
             u = self._read(N.nvmlDeviceGetUtilizationRates, h)
             if u is not None:
-                d.util_gpu, d.util_mem = u.gpu, u.memory
+                d.util_gpu = _valid_pct(getattr(u, "gpu", None))
+                d.util_mem = _valid_pct(getattr(u, "memory", None))
             enc = self._read(N.nvmlDeviceGetEncoderUtilization, h)
             dec = self._read(N.nvmlDeviceGetDecoderUtilization, h)
-            d.enc = enc[0] if enc else None
-            d.dec = dec[0] if dec else None
+            d.enc = _valid_pct(enc[0]) if enc else None
+            d.dec = _valid_pct(dec[0]) if dec else None
             d.temp = self._read(N.nvmlDeviceGetTemperature, h, N.NVML_TEMPERATURE_GPU)
-            p = self._read(N.nvmlDeviceGetPowerUsage, h)
-            d.power_w = p / 1000 if p is not None else None
-            pl = self._read(N.nvmlDeviceGetEnforcedPowerLimit, h)
-            d.power_limit_w = pl / 1000 if pl is not None else None
-            d.fan = self._read(N.nvmlDeviceGetFanSpeed, h)
-            d.pstate = self._read(N.nvmlDeviceGetPerformanceState, h)
+            d.power_w = _valid_watts(self._read(N.nvmlDeviceGetPowerUsage, h))
+            d.power_limit_w = _valid_watts(self._read(N.nvmlDeviceGetEnforcedPowerLimit, h))
+            d.fan = _valid_pct(self._read(N.nvmlDeviceGetFanSpeed, h))
+            d.pstate = _valid_pstate(self._read(N.nvmlDeviceGetPerformanceState, h))
             d.sm_clock = self._read(N.nvmlDeviceGetClockInfo, h, N.NVML_CLOCK_SM)
             d.sm_clock_max = self._read(N.nvmlDeviceGetMaxClockInfo, h, N.NVML_CLOCK_SM)
             d.mem_clock = self._read(N.nvmlDeviceGetClockInfo, h, N.NVML_CLOCK_MEM)
             d.video_clock = self._read(N.nvmlDeviceGetClockInfo, h, N.NVML_CLOCK_VIDEO)
             d.pcie_rx_kbs = self._read(N.nvmlDeviceGetPcieThroughput, h, N.NVML_PCIE_UTIL_RX_BYTES)
             d.pcie_tx_kbs = self._read(N.nvmlDeviceGetPcieThroughput, h, N.NVML_PCIE_UTIL_TX_BYTES)
-            d.pcie_gen = self._read(N.nvmlDeviceGetCurrPcieLinkGeneration, h)
-            d.pcie_width = self._read(N.nvmlDeviceGetCurrPcieLinkWidth, h)
+            d.pcie_gen = _valid_pos_int(self._read(N.nvmlDeviceGetCurrPcieLinkGeneration, h))
+            d.pcie_width = _valid_pos_int(self._read(N.nvmlDeviceGetCurrPcieLinkWidth, h))
             event_reasons_fn = getattr(N, "nvmlDeviceGetCurrentClocksEventReasons", None)
             reasons = self._read(event_reasons_fn, h) if event_reasons_fn is not None else None
             if reasons is None:
