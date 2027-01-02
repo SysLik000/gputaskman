@@ -3454,7 +3454,7 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
     async def test_inspector_wraps_long_redacted_command_lines(self):
         snap = snapshot()
         row = snap.procs[0]
-        row.detail.cmdline += ["x" * 520, "--api-key-file=hidden-path", "--port", "59871"]
+        row.detail.cmdline += ["--notes", "x" * 520, "--api-key-file=hidden-path", "--port", "59871"]
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()
             app.selected_key = row.key
@@ -3463,7 +3463,7 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 panel = app.query_one("#inspector", Static)
                 command = panel.content.renderables[-1]
-                self.assertEqual(command.plain, "server.exe --api-key *** " + "x" * 520
+                self.assertEqual(command.plain, "server.exe --api-key *** --notes " + "x" * 520
                                  + " --api-key-file=*** --port 59871")
                 inspector = app.query_one("#inspector-scroll")
                 inspector.scroll_end(animate=False)

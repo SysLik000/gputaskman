@@ -25,23 +25,23 @@ COMMAND = ["C:\\tools\\llama-server.exe", "--model", "C:\\models\\m.gguf", "--ap
            "--api_key=" + SECRET, "--api-key-file=C:\\keys\\secret.txt", "--system-prompt", LONG_ARG, "--tail", TAIL]
 
 
-def snapshot() -> Snapshot:
+def snapshot(command: list[str] | None = None) -> Snapshot:
     def row(pid, name, cmdline, **extra):
         return ProcRow(pid, name, "LLM", ProcGpu(dedicated=GiB), ProcDetail(pid, name, cmdline=cmdline), **extra)
 
     return Snapshot(taken=1, adapter=None, adapters=[], nv=None, driver="", cuda="",
                     vram_total=16 * GiB, vram_used=4 * GiB, shared_used=0,
-                    procs=[row(10, "llama-server.exe", list(COMMAND)),
+                    procs=[row(10, "llama-server.exe", list(command or COMMAND)),
                            row(20, "protected.exe", []),  # command line unreadable
                            row(30, "vmwp.exe", [], host=True, origin="windows")])
 
 
-def run_cli(*args: str) -> tuple[str, str, int]:
+def run_cli(*args: str, command: list[str] | None = None) -> tuple[str, str, int]:
     out, err, code = io.StringIO(), io.StringIO(), 0
     with patch("sys.argv", ["gputaskman", *args]), patch("gputaskman.cli.time.sleep"), \
             patch("gputaskman.collector.Collector") as collector, \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        collector.return_value.sample.return_value = snapshot()
+        collector.return_value.sample.return_value = snapshot(command)
         try:
             main()
         except SystemExit as stop:
@@ -61,6 +61,22 @@ class CommandLineJsonTests(unittest.TestCase):
         self.assertEqual(shown[3:7], ["--api-key", "***", "--api_key=***", "--api-key-file=***"])
         self.assertNotIn(SECRET, out)
         self.assertNotIn("secret.txt", out)
+
+    def test_every_value_after_a_multi_value_api_key_is_hidden(self):
+        # vLLM's --api-key / --api_key take several space-separated values; --api-key-file takes one path.
+        keys = ["KEY-ONE-SYNTHETIC", "KEY-TWO-SYNTHETIC", "KEY-THREE-SYNTHETIC", "UNDER-ONE-SYNTHETIC",
+                "UNDER-TWO-SYNTHETIC", "INLINE-SYNTHETIC", "FILE-SYNTHETIC.txt"]
+        command = ["vllm", "serve", "my-model", "--api-key", keys[0], keys[1], keys[2], "--port", "8000",
+                   "--api_key", keys[3], keys[4], "--served-model-name", "served", "--api-key=" + keys[5], "ordinary",
+                   "--api-key-file", keys[6], "after-file", "--system-prompt", LONG_ARG, "--tail", TAIL]
+        out, _, code = run_cli("--json", "--no-system", "--command-lines", command=command)
+        self.assertEqual(code, 0)
+        for key in keys:
+            self.assertNotIn(key, out)
+        self.assertEqual(json.loads(out)["processes"][0]["command_line"], [
+            "vllm", "serve", "my-model", "--api-key", "***", "***", "***", "--port", "8000",
+            "--api_key", "***", "***", "--served-model-name", "served", "--api-key=***", "ordinary",
+            "--api-key-file", "***", "after-file", "--system-prompt", LONG_ARG, "--tail", TAIL])
 
     def test_an_unreadable_command_is_null_not_empty(self):
         out, _, _ = run_cli("--json", "--no-system", "--command-lines")

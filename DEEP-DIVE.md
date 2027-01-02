@@ -1885,7 +1885,8 @@ file paths, but model and process names still require review.
 process has a `command_line`: the arguments the monitor already reads, in order and uncut, as a list of
 strings. It is `null` when the command line cannot be read (a protected process or a Windows host row in WSL),
 never an empty list. The inspector's redaction applies: the values of `--api-key`, `--api_key` and
-`--api-key-file` become `***`. **Nothing else is recognized as a secret**, so a password, token or signed URL in
+`--api-key-file` become `***`, including every further value after `--api-key` or `--api_key` up to the next
+option (vLLM accepts several). **Nothing else is recognized as a secret**, so a password, token or signed URL in
 another argument is printed as it is. Read the output before you share it. The flag is only for one-shot `--json`:
 `record` does not take it, so recordings never contain command lines, and the text report does not print them.
 

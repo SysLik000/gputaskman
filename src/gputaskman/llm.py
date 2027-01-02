@@ -277,19 +277,27 @@ def api_key(cmd: list[str]) -> str | None:
 
 
 def redact_cmdline(cmd: list[str]) -> list[str]:
-    """Command line with API keys and key-file paths replaced, for display."""
-    out, hide = [], False
+    """Command line with API keys and key-file paths replaced, for display.
+
+    vLLM's --api-key / --api_key take several space-separated values, so every argument after the first one is
+    hidden too, up to the next option. An inline --api-key=VALUE and a one-path --api-key-file hide just that value.
+    """
+    out, hide, more = [], False, False
     for arg in cmd:
         if hide:
             out.append("***")
             hide = False
+        elif more and not arg.startswith("-"):
+            out.append("***")
         elif is_secret_flag(arg):
             out.append(arg)
-            hide = True
+            hide, more = True, arg.replace("_", "-") == "--api-key"
         elif "=" in arg and is_secret_flag(arg.split("=", 1)[0]):
             out.append(arg.split("=", 1)[0] + "=***")
+            more = False
         else:
             out.append(arg)
+            more = False
     return out
 
 
