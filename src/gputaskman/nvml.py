@@ -40,8 +40,8 @@ def _valid_pstate(v) -> int | None:
     return v
 
 
-def _valid_pos_int(v) -> int | None:
-    if isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v >= (1 << 32) - 1:
+def _valid_uint(v, *, minimum: int = 0) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum or v >= (1 << 32) - 1:
         return None
     return v
 
@@ -202,7 +202,8 @@ class Nvml:
             d.temp = self._read(N.nvmlDeviceGetTemperature, h, N.NVML_TEMPERATURE_GPU)
             d.power_w = _valid_watts(self._read(N.nvmlDeviceGetPowerUsage, h))
             d.power_limit_w = _valid_watts(self._read(N.nvmlDeviceGetEnforcedPowerLimit, h))
-            d.fan = _valid_pct(self._read(N.nvmlDeviceGetFanSpeed, h))
+            # NVML measures fan speed relative to the noise tolerance limit, so it can exceed 100%.
+            d.fan = _valid_uint(self._read(N.nvmlDeviceGetFanSpeed, h))
             d.pstate = _valid_pstate(self._read(N.nvmlDeviceGetPerformanceState, h))
             d.sm_clock = self._read(N.nvmlDeviceGetClockInfo, h, N.NVML_CLOCK_SM)
             d.sm_clock_max = self._read(N.nvmlDeviceGetMaxClockInfo, h, N.NVML_CLOCK_SM)
@@ -210,8 +211,8 @@ class Nvml:
             d.video_clock = self._read(N.nvmlDeviceGetClockInfo, h, N.NVML_CLOCK_VIDEO)
             d.pcie_rx_kbs = self._read(N.nvmlDeviceGetPcieThroughput, h, N.NVML_PCIE_UTIL_RX_BYTES)
             d.pcie_tx_kbs = self._read(N.nvmlDeviceGetPcieThroughput, h, N.NVML_PCIE_UTIL_TX_BYTES)
-            d.pcie_gen = _valid_pos_int(self._read(N.nvmlDeviceGetCurrPcieLinkGeneration, h))
-            d.pcie_width = _valid_pos_int(self._read(N.nvmlDeviceGetCurrPcieLinkWidth, h))
+            d.pcie_gen = _valid_uint(self._read(N.nvmlDeviceGetCurrPcieLinkGeneration, h), minimum=1)
+            d.pcie_width = _valid_uint(self._read(N.nvmlDeviceGetCurrPcieLinkWidth, h), minimum=1)
             event_reasons_fn = getattr(N, "nvmlDeviceGetCurrentClocksEventReasons", None)
             reasons = self._read(event_reasons_fn, h) if event_reasons_fn is not None else None
             if reasons is None:

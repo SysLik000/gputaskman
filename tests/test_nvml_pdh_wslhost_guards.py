@@ -133,6 +133,8 @@ class NvmlPdhWslhostGuardsTests(unittest.TestCase):
             reader = nvml_mod.Nvml()
             try:
                 ok_dev = reader.sample()[0]
+                ok_api.nvmlDeviceGetFanSpeed = lambda _h: 105
+                self.assertEqual(reader.sample()[0].fan, 105)
             finally:
                 reader.close()
         self.assertEqual(
