@@ -824,6 +824,7 @@ uv run --locked gtm                     # shorter alias
 uv run --locked gputaskman -i 2         # sample every two seconds
 uv run --locked gputaskman --once       # one text snapshot
 uv run --locked gputaskman --json       # one JSON snapshot; implies --once
+uv run --locked gputaskman --json --command-lines   # also each process's command line (--api-key values hidden)
 uv run --locked gputaskman diff before.json after.json   # compare two --json snapshots
 uv run --locked gputaskman record -o session.jsonl --duration 300   # append one --json snapshot per second for 5 minutes
 uv run --locked gputaskman replay session.jsonl                     # play that recording back, offline
@@ -1905,6 +1906,15 @@ responses. It does not dump model weights or send telemetry. **The normal inspec
 output can contain paths, command-line flags, model names, and local ports. Review and redact
 captures before posting them publicly.** The screenshot helper omits command lines and full
 file paths, but model and process names still require review.
+
+`--json` leaves out each process's full command line unless you add `--command-lines`. Then every
+process has a `command_line`: the arguments the monitor already reads, in order and uncut, as a list of
+strings. It is `null` when the command line cannot be read (a protected process or a Windows host row in WSL),
+never an empty list. The inspector's redaction applies: the values of `--api-key`, `--api_key` and
+`--api-key-file` become `***`, including every further value after `--api-key` or `--api_key` up to the next
+option (vLLM accepts several). **Nothing else is recognized as a secret**, so a password, token or signed URL in
+another argument is printed as it is. Read the output before you share it. The flag is only for one-shot `--json`:
+`record` does not take it, so recordings never contain command lines, and the text report does not print them.
 
 | Symptom | What to check |
 |---|---|

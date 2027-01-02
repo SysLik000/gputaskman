@@ -8,7 +8,7 @@ import os
 
 from .collector import ProcRow, Snapshot
 from .llm import (LOG_HISTORY_LABEL, gb, log_buffer_text, offload_dict, offload_text,
-                  server_gauge_text, vllm_rate_text)
+                  redact_cmdline, server_gauge_text, vllm_rate_text)
 from .nvml import format_metric
 from .pdh import ProcGpu
 from .procinfo import VLLM_PIPELINE_NOTE
@@ -218,7 +218,8 @@ def _server_dict(server) -> dict:
     return out
 
 
-def to_dict(s: Snapshot) -> dict:
+def to_dict(s: Snapshot, *, command_lines: bool = False) -> dict:
+    """command_lines: add each process's redacted command line (opt-in; see `redact_cmdline`)."""
     nv = dataclasses.asdict(s.nv) if s.nv else None
     adapter = dataclasses.asdict(s.adapter) if s.adapter else None
     if adapter is not None and s.backend == "drm" and s.nv and s.nv.driver_model == "radeon":
@@ -265,6 +266,8 @@ def to_dict(s: Snapshot) -> dict:
             "model_files": [dataclasses.asdict(m) for m in p.detail.models],
             "installed_models": [dataclasses.asdict(m) for m in p.detail.candidates],
         }
+        if command_lines:  # unreadable (protected process, WSL host row) is null, not an empty command
+            item["command_line"] = redact_cmdline(p.detail.cmdline) if p.detail.cmdline else None
         if s.c2c and not p.host and p.numa is not None:
             item["numa"] = dataclasses.asdict(p.numa)
         if p.detail.mlx_arg:
@@ -494,11 +497,11 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
     return "\n".join(out)
 
 
-def to_json_dict(s: Snapshot, system=None, system_error: str | None = None) -> dict:
+def to_json_dict(s: Snapshot, system=None, system_error: str | None = None, *, command_lines: bool = False) -> dict:
     """The --json object: to_dict plus the optional OS-reported "system" section (or why it is missing)."""
     from . import host as hostmod
 
-    d = to_dict(s)
+    d = to_dict(s, command_lines=command_lines)
     if system is not None:
         d["system"] = hostmod.to_dict(system)
     elif system_error:
@@ -506,12 +509,15 @@ def to_json_dict(s: Snapshot, system=None, system_error: str | None = None) -> d
     return d
 
 
-def dump(s: Snapshot, as_json: bool, system=None, system_error: str | None = None) -> str:
-    """system: an optional host.HostSample (OS-reported system RAM/CPU); system_error: why it is missing."""
+def dump(s: Snapshot, as_json: bool, system=None, system_error: str | None = None, *,
+         command_lines: bool = False) -> str:
+    """system: an optional host.HostSample (OS-reported system RAM/CPU); system_error: why it is missing.
+
+    command_lines only applies to JSON: the text report never prints command lines."""
     from . import host as hostmod
 
     if as_json:
-        return json.dumps(to_json_dict(s, system, system_error), indent=2, default=str)
+        return json.dumps(to_json_dict(s, system, system_error, command_lines=command_lines), indent=2, default=str)
     text = to_text(s)
     if system is not None:
         return text + "\n\n" + hostmod.to_text(system)

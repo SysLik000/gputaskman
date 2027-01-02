@@ -273,6 +273,10 @@ def main() -> None:
                                         "gputaskman compare BASELINE.jsonl CANDIDATE.jsonl compares two recordings offline.")
     ap.add_argument("--once", action="store_true", help="print one snapshot and exit (no TUI)")
     ap.add_argument("--json", action="store_true", help="print one JSON snapshot and exit (implies --once)")
+    ap.add_argument("--command-lines", action="store_true",
+                    help="with --json: add each process's full command line as a list of arguments. --api-key and "
+                         "--api-key-file values are hidden; other secrets in arguments are not detected, so review "
+                         "the output before sharing it (default: command lines are left out)")
     ap.add_argument("--gpu", type=int, help="show only this GPU (TUI default: all; one-shot default: 0)")
     ap.add_argument("--list-gpus", action="store_true", help="list selectable GPU adapters and exit")
     ap.add_argument("--sensors", action="store_true",
@@ -291,6 +295,8 @@ def main() -> None:
         ap.error("--gpu must be a non-negative index")
     if not math.isfinite(args.interval) or args.interval <= 0:
         ap.error("--interval must be a finite number greater than zero")
+    if args.command_lines and not args.json:
+        ap.error("--command-lines needs --json")
 
     _check_platform()
 
@@ -377,7 +383,7 @@ def main() -> None:
                     system = sampler.sample()
                 except Exception as error:
                     system_error = f"{type(error).__name__}: {error}"
-            print(dump(snapshot, args.json, system, system_error))
+            print(dump(snapshot, args.json, system, system_error, command_lines=args.command_lines))
         finally:
             c.close()
         return
