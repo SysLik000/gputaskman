@@ -192,10 +192,19 @@ class AmdSmi:
                 return None
             return v
 
+        def _valid_pct(v: float | None) -> float | None:
+            if v is None or v < 0 or v > 100:
+                return None
+            return v
+
+        def _valid_u16_power(v: float | None) -> float | None:
+            v = _valid_metric(v)
+            return None if v == (1 << 16) - 1 else v
+
         activity = self._call("amdsmi_get_gpu_activity", self.handle)
         if isinstance(activity, dict):
-            d.util_gpu = _valid_metric(_number(activity.get("gfx_activity")))
-            d.util_mem = _valid_metric(_number(activity.get("umc_activity")))
+            d.util_gpu = _valid_pct(_number(activity.get("gfx_activity")))
+            d.util_mem = _valid_pct(_number(activity.get("umc_activity")))
         power = self._call("amdsmi_get_power_info", self.handle)
         if isinstance(power, dict):
             p = _valid_metric(_number(power.get("socket_power")))
@@ -211,14 +220,14 @@ class AmdSmi:
             metrics = self._call("amdsmi_get_gpu_metrics_info", self.handle)
             if isinstance(metrics, dict):
                 if d.power_w is None:
-                    p = _valid_metric(_number(metrics.get("current_socket_power")))
+                    p = _valid_u16_power(_number(metrics.get("current_socket_power")))
                     if p is None:
-                        p = _valid_metric(_number(metrics.get("average_socket_power")))
+                        p = _valid_u16_power(_number(metrics.get("average_socket_power")))
                     d.power_w = p
                 if d.util_gpu is None:
-                    d.util_gpu = _valid_metric(_number(metrics.get("average_gfx_activity")))
+                    d.util_gpu = _valid_pct(_number(metrics.get("average_gfx_activity")))
                 if d.util_mem is None:
-                    d.util_mem = _valid_metric(_number(metrics.get("average_umc_activity")))
+                    d.util_mem = _valid_pct(_number(metrics.get("average_umc_activity")))
         if d.power_limit_w is None:
             cap = self._call("amdsmi_get_power_cap_info", self.handle, 0)
             if isinstance(cap, dict):

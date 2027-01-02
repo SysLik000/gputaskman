@@ -101,6 +101,35 @@ class EdgeTemperatureSentinelTests(unittest.TestCase):
         )
         self.assertEqual(amdsmi._read_vram_bytes(vram_api, "gpu"), (None, None))
 
+    def test_activity_percentages_and_metrics_uint16_power_sentinels(self):
+        def make_api(activity, metrics):
+            return SimpleNamespace(
+                amdsmi_init=lambda: None, amdsmi_shut_down=lambda: None,
+                amdsmi_get_processor_handles=lambda: ["gpu"],
+                amdsmi_get_gpu_device_bdf=lambda _h: "0000:03:00.0",
+                amdsmi_get_gpu_activity=lambda _h: activity,
+                amdsmi_get_gpu_metrics_info=lambda _h: metrics,
+            )
+
+        p = AmdSmi(amd_adapter(), [amd_adapter()], make_api(
+            {"gfx_activity": 65535, "umc_activity": 101},
+            {"current_socket_power": 0xFFFF, "average_socket_power": 0xFFFF,
+             "average_gfx_activity": 0xFFFF, "average_umc_activity": 101},
+        ))
+        self.addCleanup(p.close)
+        s = p.sample()
+        self.assertIsNone(s.util_gpu)
+        self.assertIsNone(s.util_mem)
+        self.assertIsNone(s.power_w)
+
+        p_ok = AmdSmi(amd_adapter(), [amd_adapter()], make_api(
+            {"gfx_activity": 0, "umc_activity": 100},
+            {"current_socket_power": 0xFFFF, "average_socket_power": 42},
+        ))
+        self.addCleanup(p_ok.close)
+        s_ok = p_ok.sample()
+        self.assertEqual((s_ok.util_gpu, s_ok.util_mem, s_ok.power_w), (0, 100, 42))
+
 
 if __name__ == "__main__":
     unittest.main()
