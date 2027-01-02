@@ -456,8 +456,9 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         for i, g in enumerate(p.llm.models):
             kind = p.llm.kind_label(i)
             ev = p.llm.files[i].evidence if i < len(p.llm.files) else ""
+            ctx_train = "n/a" if g.ctx_train is None else g.ctx_train
             out.append(f"   {kind}: {p.llm.label(i)}  [{g.arch}, {g.params_label} params, {g.quant}, {g.n_layers} layers, "
-                       f"ctx_train {g.ctx_train}]  {p.llm.file_label(i)}  evidence: {ev}")
+                       f"ctx_train {ctx_train}]  {p.llm.file_label(i)}  evidence: {ev}")
         for f in p.llm.other_files:
             kind = f", {f.kind_label}" if f.kind_label else ""
             out.append(f"   file: {f.store_name or f.path}  ({gb(f.size)}{kind})  evidence: {f.evidence}")
@@ -467,9 +468,10 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             out.append(f"   {gb(seg.bytes):>9}  {seg.label}{'' if seg.exact else ''}")
         if p.llm.server:
             sv = p.llm.server
+            ctx = "n/a" if sv.n_ctx is None else str(sv.n_ctx)
             busy = "n/a" if sv.slots_busy is None else str(sv.slots_busy)
             total_slots = "n/a" if sv.slots_total is None else str(sv.slots_total)
-            out.append(f"   server: {sv.kind} {sv.url} ctx={sv.n_ctx} slots={busy}/{total_slots}"
+            out.append(f"   server: {sv.kind} {sv.url} ctx={ctx} slots={busy}/{total_slots}"
                        + (f" gen={sv.gen_tok_s:.1f} tok/s" if sv.gen_tok_s is not None and sv.kind != "vllm" else "")
                        + (" sleeping (runtime-reported)" if sv.sleeping else ""))
             if p.llm.server_source == "parent":
