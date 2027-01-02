@@ -238,14 +238,18 @@ it is never GPU bytes and never added to a GPU total. `n/a` means the OS wouldn'
 row seen from WSL); `…` means one more sample is needed. Inside WSL they describe the Linux VM.
 `--no-system` hides them.
 
-Keys: `↑/↓` select · `s` or click a column label to sort (click again to reverse; active header underlined) · `c` chart · `a` show all · `p` pause · `?` this help · `q` quit
+Keys: `↑/↓` select · `s` or click a column label to sort (click again to reverse; active header underlined) · `c` chart · `g` GPU filter · `a` show all · `p` pause · `?` this help · `q` quit
 
 All eight trend charts are visible by default. They stack in narrow terminals and
 share rows when there is room. Click the **Charts** dropdown to show all charts or
-one metric; `c` cycles the same choices. A blank sample means no reading; zero is
-drawn at the baseline. Percentage charts use 0–100%, temperature uses 0–120°C,
-and the power and clock scales are shown below the charts. In short terminals,
-scroll the dashboard or inspector without losing the process list.
+one metric; `c` cycles the same choices. On a multi-GPU session, the **GPU** dropdown
+beside Charts chooses All GPUs or one original slot; `g` cycles All GPUs and each GPU
+in turn, then back to All. The GPU dropdown is hidden for single-GPU and pinned `--gpu N` sessions.
+
+A blank sample means no reading; zero is drawn at the baseline. Percentage charts use
+0–100%, temperature uses 0–120°C, and the power and clock scales are shown below the
+charts. In short terminals, scroll the dashboard or inspector without losing the
+process list.
 """
 
 
@@ -322,17 +326,23 @@ class GpuTaskManager(App):
     #chart-controls { height: 1; }
     #chart-label { width: 8; text-style: bold; }
     #chart-mode { width: 24; }
+    #chart-mode.multi-gpu { width: 1fr; max-width: 24; min-width: 14; }
     #chart-mode SelectOverlay { border: solid $accent; padding: 0 1; }
+    #gpu-label { width: 5; text-style: bold; }
+    #gpu-mode { width: 1fr; max-width: 24; min-width: 14; }
+    #gpu-mode SelectOverlay { border: solid $accent; padding: 0 1; }
     #chart-hint { width: 1fr; color: $text-muted; }
     #charts { height: auto; }
     #chart-note { height: auto; color: $text-muted; }
     #procs { height: 1fr; min-height: 4; }
+    #procs.wsl-hidden { border-bottom: solid $warning; }
     #inspector-scroll { height: auto; max-height: 30%; overflow-y: auto; border: round $secondary; padding: 0 1; }
     """
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("s", "cycle_sort", "Sort"),
         Binding("c", "cycle_chart", "Chart"),
+        Binding("g", "cycle_gpu", "GPU"),
         Binding("a", "toggle_all", "All/Top"),
         Binding("m", "toggle_monitoring", "Slim/Full"),
         Binding("p", "pause", "Pause"),
@@ -408,6 +418,8 @@ class GpuTaskManager(App):
         self.hist_enc: deque = deque(maxlen=60)
         self.hist_dec: deque = deque(maxlen=60)
         self.chart_idx = -1
+        self.focused_gpu: int | None = None
+        self._gpu_select_options: tuple[tuple[Text, int], ...] = ()
         self._auto_selected = False
 
     @property
@@ -433,7 +445,18 @@ class GpuTaskManager(App):
                         [("All charts", -1), *((self.CHARTS[index], index) for index in self.available_charts)],
                         value=-1, allow_blank=False, compact=True, id="chart-mode",
                     )
-                    yield Static("Click to choose · c cycles", id="chart-hint")
+                    gpu_label = Static("GPU", id="gpu-label")
+                    gpu_label.display = False
+                    yield gpu_label
+                    gpu_select = Select(
+                        [("All GPUs", -1)],
+                        value=-1, allow_blank=False, compact=True, id="gpu-mode",
+                    )
+                    gpu_select.display = False
+                    yield gpu_select
+                    hint = Static("Click to choose · c cycles", id="chart-hint")
+                    hint.display = False
+                    yield hint
                 yield Static(id="charts")
                 yield Static(id="chart-note")
         table = DataTable(id="procs", cursor_type="row", zebra_stripes=True)
@@ -446,6 +469,8 @@ class GpuTaskManager(App):
         t = self.query_one("#procs", DataTable)
         self._set_columns(t, self.sorts[self.sort_idx][0])
         self.query_one("#device", Static).border_subtitle = f"v{__version__}"
+        self.watch(self.query_one("#gpu-mode", Select), "expanded", self._gpu_list_expanded, init=False)
+        self._sync_gpu_selector()
         t.focus()
         self.poll()
 
@@ -461,6 +486,132 @@ class GpuTaskManager(App):
     def _visible_sorts(self):
         columns = self._table_columns()
         return [pair for pair in self.SORTS if self.SORT_COLUMNS[pair[0]] in columns]
+
+    def _session_multi(self) -> bool:
+        return len(self.snapshots) > 1
+
+    def _visible_gpus(self) -> list[tuple[int, Snapshot]]:
+        if not self.snapshots:
+            return []
+        if self.focused_gpu is None or not self._session_multi():
+            return list(enumerate(self.snapshots))
+        if 0 <= self.focused_gpu < len(self.snapshots):
+            return [(self.focused_gpu, self.snapshots[self.focused_gpu])]
+        return list(enumerate(self.snapshots))
+
+    def _linux_wsl_hidden(self, row: ProcRow) -> bool:
+        snap = self._row_snapshots.get(row.key)
+        if snap is None or snap.backend != "wsl" or row.host:
+            return False
+        if self.focused_gpu is not None and self._session_multi():
+            return True
+        return row.gpu_index != 0
+
+    def _visible_process_rows(self, fallback: Snapshot | None = None) -> list[ProcRow]:
+        visible = self._visible_gpus()
+        if not visible:
+            return []
+        if not self._session_multi():
+            return self.visible_rows(visible[0][1] if fallback is None else fallback)
+        rows = [row for _, snap in visible for row in self.visible_rows(snap)]
+        rows = [row for row in rows if not self._linux_wsl_hidden(row)]
+        sort_name = self.sorts[self.sort_idx][0]
+        sample = fallback or visible[0][1]
+        if sort_name != "VRAM" or not any(snap.backend == "wsl" for _, snap in visible):
+            rows = self._sorted_rows(rows, sample)
+        return rows
+
+    def set_focused_gpu(self, index: int | None) -> None:
+        if index is not None and (not self._session_multi() or not 0 <= index < len(self.snapshots)):
+            index = None
+        self.focused_gpu = index
+        if not self.is_running or self.snap is None or not self.snapshots:
+            return
+        visible = self._visible_gpus()
+        self.snap = visible[0][1]
+        self.render_dashboard()
+        self.render_table(self.snap)
+        self.render_inspector()
+        self._sync_gpu_selector()
+
+    def _gpu_choice_label(self, index: int, snap: Snapshot) -> str:
+        name = snap.adapter.name if snap.adapter else (snap.nv.name if snap.nv else "GPU")
+        return f"GPU {index}: {name}"
+
+    def _gpu_selector_open(self) -> bool:
+        for widget_id in ("#chart-mode", "#gpu-mode"):
+            selector = next(iter(self.query(widget_id)), None)
+            if isinstance(selector, Select) and selector.expanded:
+                return True
+        return False
+
+    def _gpu_list_expanded(self, expanded: bool) -> None:
+        if not expanded:
+            self._sync_gpu_selector()
+
+    def _sync_gpu_selector(self) -> None:
+        selector = next(iter(self.query("#gpu-mode")), None)
+        label = next(iter(self.query("#gpu-label")), None)
+        charts = next(iter(self.query("#chart-mode")), None)
+        if not isinstance(selector, Select):
+            return
+        count = self._known_gpu_count()
+        multi = count is not None and count > 1
+        if isinstance(charts, Select):
+            charts.set_class(multi, "multi-gpu")
+        if not multi and selector.has_focus_within:
+            table = next(iter(self.query("#procs")), None)
+            if isinstance(table, DataTable):
+                table.focus()
+        selector.display = multi
+        if label is not None:
+            label.display = multi
+        if not multi:
+            self._gpu_select_options = ()
+            self._update_chart_hint()
+            return
+        options = ((Text("All GPUs"), -1), *(
+            (Text(self._gpu_choice_label(index, snap)), index) for index, snap in enumerate(self.snapshots)))
+        with selector.prevent(Select.Changed):
+            if options != self._gpu_select_options and not selector.expanded:
+                selector.set_options(list(options))
+                self._gpu_select_options = options
+            wanted = -1 if self.focused_gpu is None else self.focused_gpu
+            if selector.value != wanted:
+                selector.value = wanted
+        self._update_chart_hint()
+
+    def _known_gpu_count(self) -> int | None:
+        if self.gpu_index is not None:
+            return 1
+        if self.snapshots:
+            return len(self.snapshots)
+        return None
+
+    def _update_chart_hint(self) -> None:
+        hint = next(iter(self.query("#chart-hint")), None)
+        if hint is None:
+            return
+        count = self._known_gpu_count()
+        if count is None:
+            hint.display = self.size.width >= 100
+            if hint.display:
+                hint.update("Click to choose · c cycles")
+            return
+        if count < 2:
+            hint.display = True
+            hint.update("Click to choose · c cycles")
+            return
+        if self.size.width < 100:
+            hint.display = False
+            return
+        hint.display = True
+        hint.update("Click to choose · c and g cycle")
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "cycle_gpu" and len(self.snapshots) < 2:
+            return False
+        return True
 
     def _set_columns(self, t: DataTable, sort_name: str) -> None:
         """(Re)build headers, underlining the sorted column's label."""
@@ -587,6 +738,8 @@ class GpuTaskManager(App):
             else:
                 self.selected_key = self.selected_key[2:] if self.selected_key.startswith("0:") else None
         self.snapshots = snapshots
+        if self.focused_gpu is not None and (not multi or self.focused_gpu >= len(snapshots)):
+            self.focused_gpu = None
         if columns_changed:
             active = self.sorts[self.sort_idx]
             self.sorts = self._visible_sorts()
@@ -595,6 +748,7 @@ class GpuTaskManager(App):
             else:
                 self.sort_idx = 0
                 self.sort_reverse = False
+            self.refresh_bindings()
         self._row_snapshots = {}
         for index, snap in enumerate(snapshots):
             for row in snap.procs:
@@ -602,8 +756,10 @@ class GpuTaskManager(App):
                 self._row_snapshots[row.key] = snap
             self._use_history(index)
             self._record_sample(snap)
-        self._use_history(0)
-        self.snap = snapshots[0]
+        visible = self._visible_gpus()
+        shown = visible[0][0] if visible else 0
+        self._use_history(shown)
+        self.snap = visible[0][1] if visible else snapshots[0]
         if not self._auto_selected:
             llm = next((r for r in sorted(
                 (r for s in snapshots for r in s.procs), key=self.SORTS[0][1]) if r.llm), None)
@@ -613,6 +769,7 @@ class GpuTaskManager(App):
         self.render_dashboard()
         self.render_table(self.snap)
         self.render_inspector()
+        self._sync_gpu_selector()
 
     def _use_history(self, index: int) -> None:
         names = ("util", "clock", "bw", "vram", "temp", "power", "enc", "dec")
@@ -649,12 +806,14 @@ class GpuTaskManager(App):
         return "SM"
 
     def render_dashboard(self) -> None:
-        clock_kinds = {self._clock_kind(snap) for snap in self.snapshots}
-        if len(self.snapshots) > 1:
+        visible = self._visible_gpus()
+        visible_snaps = [snap for _, snap in visible] or self.snapshots
+        clock_kinds = {self._clock_kind(snap) for snap in visible_snaps}
+        if len(visible_snaps) > 1:
             clock_label = ("/".join(kind for kind in ("SM", "GFX", "GT") if kind in clock_kinds) + " clock"
                            if "GT" in clock_kinds else "SM/GFX clock")
         else:
-            clock_label = f"{self._clock_kind(self.snapshots[0])} clock"
+            clock_label = f"{self._clock_kind(visible_snaps[0])} clock"
         if getattr(self, "_clock_label", None) != clock_label:
             self._clock_label = clock_label
             selector = self.query_one("#chart-mode", Select)
@@ -663,11 +822,11 @@ class GpuTaskManager(App):
                 (clock_label if self.CHARTS[index] == "SM clock" else self.CHARTS[index], index)
                 for index in self.available_charts)])
             selector.value = selected
-        self._clock_chart_label = self._clock_kind(self.snapshots[0])
+        self._clock_chart_label = self._clock_kind(visible_snaps[0])
         devices = []
-        layout = self.vram_layout(self.snapshots)
-        for index, snap in enumerate(self.snapshots):
-            if len(self.snapshots) > 1:
+        layout = self.vram_layout(visible_snaps)
+        for index, snap in visible:
+            if self._session_multi():
                 devices.append(Text(f"GPU {index}", style="bold"))
             devices.append(self.render_device(snap, layout))
         if self.system:
@@ -679,8 +838,12 @@ class GpuTaskManager(App):
                 system.update(Text(f"RAM/CPU unavailable: {self.host_error}", style="yellow"))
         device = self.query_one("#device", Static)
         device.border_title = "Slim monitoring" if self.monitoring else "Full diagnostics"
+        if self.focused_gpu is not None and self._session_multi():
+            device.border_subtitle = f"GPU {self.focused_gpu} · v{__version__}"
+        else:
+            device.border_subtitle = f"v{__version__}"
         device.update(
-            Group(*devices) if len(self.snapshots) > 1 else devices[0])
+            Group(*devices) if self._session_multi() else devices[0])
         self.render_charts()
 
     def render_system(self, h: HostSample) -> Group:
@@ -899,20 +1062,22 @@ class GpuTaskManager(App):
         return self.hist_dec, 100, "%", color
 
     def render_charts(self) -> None:
-        if len(self.snapshots) > 1:
+        visible = self._visible_gpus()
+        if self._session_multi():
             charts = []
             notes = []
-            for index, snap in enumerate(self.snapshots):
+            for index, snap in visible:
                 self.snap = snap
                 self._use_history(index)
                 self._clock_chart_label = self._clock_kind(snap)
                 grid, note = self._chart_content()
                 charts.extend([Text(f"GPU {index}", style="bold"), grid])
                 notes.append(f"GPU {index}: {note}")
-            self.query_one("#charts", Static).update(Group(*charts))
+            self.query_one("#charts", Static).update(Group(*charts) if charts else "")
             self.query_one("#chart-note", Static).update("\n".join(notes))
-            self.snap = self.snapshots[0]
-            self._use_history(0)
+            shown = visible[0][0] if visible else 0
+            self.snap = self.snapshots[shown]
+            self._use_history(shown)
             self._amd_chart_labels = bool(self.snap.adapter and self.snap.adapter.vendor_id == 0x1002)
             return
         if self.snap is not None:
@@ -952,6 +1117,8 @@ class GpuTaskManager(App):
         return grid, note
 
     def on_resize(self) -> None:
+        if self.is_mounted:
+            self._update_chart_hint()
         if self.is_mounted and self.snap is not None:
             self.call_after_refresh(self.render_dashboard)
             self.call_after_refresh(self.render_inspector)  # its bar is sized to the window too
@@ -1000,13 +1167,11 @@ class GpuTaskManager(App):
     def render_table(self, s: Snapshot) -> None:
         t = self.query_one("#procs", DataTable)
         saved_scroll_x = float(t.scroll_x)
-        rows = [r for snap in self.snapshots for r in self.visible_rows(snap)] if len(self.snapshots) > 1 else self.visible_rows(s)
-        if len(self.snapshots) > 1:
-            rows = [r for r in rows if not (
-                self._row_snapshots[r.key].backend == "wsl" and not r.host and r.gpu_index != 0)]
-        if len(self.snapshots) > 1 and (self.sorts[self.sort_idx][0] != "VRAM"
-                                       or not any(snap.backend == "wsl" for snap in self.snapshots)):
-            rows = self._sorted_rows(rows, s)
+        visible = self._visible_gpus()
+        rows = self._visible_process_rows(s)
+        omitted_wsl = (self.focused_gpu is not None and self._session_multi()
+                       and any(self._linux_wsl_hidden(row)
+                               for _, snap in visible for row in snap.procs))
         keep = self.selected_key
         sort_name = self.sorts[self.sort_idx][0]
         if [str(key.value) for key in t.columns] != self._table_columns():
@@ -1058,11 +1223,11 @@ class GpuTaskManager(App):
                 *system_cells,
                 Text(r.inside, style="magenta" if r.llm else "grey62", overflow="ellipsis", no_wrap=True),
                 *([Text("?" if s.backend == "wsl" and not r.host else str(r.gpu_index))]
-                  if len(self.snapshots) > 1 else []),
+                  if self._session_multi() else []),
                 key=r.key,
             )
-        multi = len(self.snapshots) > 1
-        for index, snap in enumerate(self.snapshots if multi else [s]):
+        multi = self._session_multi()
+        for index, snap in (visible if multi else [(0, s)]):
             for n, (name, size, note) in enumerate(self.summary_rows(snap)):
                 t.add_row(
                     Text(""), Text(name, style="grey62"), Text(""), Text(""),
@@ -1075,15 +1240,20 @@ class GpuTaskManager(App):
         process = t.columns["Process"]
         process.content_width = max(process.content_width if saved_scroll_x else 0,
                                     *(cell.cell_len for cell in (process.label, *t.get_column("Process"))))
-        if keep is not None:
-            try:
-                t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
-            except Exception:
-                pass
+        if keep is not None and keep in t.rows:
+            t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
+        elif multi:
+            self.selected_key = rows[0].key if rows else None
         if saved_scroll_x:
             # DataTable.clear() resets the horizontal scroll; keep a narrow/zoomed view in place.
             t.scroll_to(x=min(saved_scroll_x, float(t.max_scroll_x)), y=None, animate=False, force=True)
-        t.border_subtitle = f"sort: {self.sorts[self.sort_idx][0]}  ·  {'all' if self.show_all else 'top'} processes"
+        subtitle = f"sort: {self.sorts[self.sort_idx][0]}  ·  {'all' if self.show_all else 'top'} processes"
+        if self.focused_gpu is not None and multi:
+            subtitle += f"  ·  GPU {self.focused_gpu}"
+        t.set_class(omitted_wsl, "wsl-hidden")
+        if omitted_wsl:
+            subtitle = f"Linux rows with unknown GPU hidden  ·  GPU {self.focused_gpu}"
+        t.border_subtitle = subtitle
         if s.backend == "wsl" and not any(not r.host for r in s.procs):
             t.border_subtitle = WSL_EMPTY
 
@@ -1280,7 +1450,12 @@ class GpuTaskManager(App):
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if self.is_running and event.row_key is not None and event.row_key.value is not None:
-            self.selected_key = str(event.row_key.value)
+            key = str(event.row_key.value)
+            table = next(iter(self.query("#procs")), None)
+            # A queued highlight may belong to the previous GPU view.
+            if not isinstance(table, DataTable) or key not in table.rows:
+                return
+            self.selected_key = key
             self.render_inspector()
 
     def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
@@ -1318,10 +1493,30 @@ class GpuTaskManager(App):
         nxt = order[(order.index(self.chart_idx) + 1) % len(order)] if self.chart_idx in order else -1
         self.query_one("#chart-mode", Select).value = nxt
 
+    def action_cycle_gpu(self) -> None:
+        if len(self.snapshots) < 2:
+            return
+        if self._gpu_selector_open():
+            return
+        if self.focused_gpu is None:
+            nxt: int | None = 0
+        elif self.focused_gpu + 1 < len(self.snapshots):
+            nxt = self.focused_gpu + 1
+        else:
+            nxt = None
+        self.set_focused_gpu(nxt)
+
     def on_select_changed(self, event: Select.Changed) -> None:
-        if self.is_running and event.select.id == "chart-mode" and isinstance(event.value, int):
+        if not self.is_running or not isinstance(event.value, int):
+            return
+        if event.select.id == "chart-mode":
             self.chart_idx = event.value
             self.render_charts()
+            return
+        if event.select.id == "gpu-mode":
+            nxt = None if event.value < 0 else event.value
+            if nxt != self.focused_gpu:
+                self.set_focused_gpu(nxt)
 
     def action_toggle_all(self) -> None:
         self.show_all = not self.show_all
