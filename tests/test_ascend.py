@@ -124,6 +124,45 @@ class AscendTests(unittest.TestCase):
         self.assertEqual(ascend.parse_proc_mem(data),
                          [(38329, "hlt_host_devmm_", 100683776), (7, "worker", 3 * MB)])
 
+    def test_parse_proc_mem_rejects_unicode_digits_and_oversized_values(self):
+        for bad in (
+            "Process id:٧ Process name:worker Process memory(MB):10",
+            "Process id:7 Process name:worker Process memory(MB):\u00b2",
+            "Process id:7 Process name:worker Process memory(MB):" + "9" * 5000,
+            "Process id:7 Process name:worker Process memory(MB):" + str(1 << 60),
+            "Process id:1234567890 Process name:worker Process memory(MB):10",
+            "Process id:7 Process name:worker Process memory(B):" + str(1 << 64),
+        ):
+            with self.subTest(bad=bad[:60]):
+                with self.assertRaises(ValueError):
+                    ascend.parse_proc_mem(bad)
+
+    def test_parse_info_ignores_unicode_digit_head_rows(self):
+        text = (
+            "| 0 310P3 | OK | NA 45 0 / 0 |\n"
+            "| ٠ 310P3 | OK | NA 45 0 / 0 |\n"
+            "| 0 0 | 0000:0b:00.0 | 0 24 / 100 |\n"
+        )
+        (row,) = ascend.parse_info(text)
+        self.assertEqual((row["npu"], row["name"], row["bus"]), (0, "310P3", "0000:0b:00.0"))
+
+    def test_watch_percentages_and_pcie_width_bounds(self):
+        parsed = ascend.parse_watch_line("0 0 10.0 45 101 255 0 105 999")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["temp"], 45)
+        self.assertEqual(parsed["ctrl_cpu"], 0)
+        for key in ("ai_core", "ai_cpu", "mem_pct", "mem_bw"):
+            self.assertIsNone(parsed[key])
+
+        chip = self.chips[0]
+        self.counters._watch[(chip.npu, chip.chip)] = (10.0, parsed)
+        with patch("gputaskman.ascend.time.monotonic", return_value=11), \
+                patch("gputaskman.ascend._read_sysfs", return_value="0"):
+            dev = self.counters.read_device(chip, 0)
+        self.assertIsNone(dev.util_gpu)
+        self.assertIsNone(dev.util_mem)
+        self.assertIsNone(dev.pcie_width)
+
     def test_watch_zero_and_stale_sample(self):
         chip = self.chips[0]
         self.counters._watch[(chip.npu, chip.chip)] = (

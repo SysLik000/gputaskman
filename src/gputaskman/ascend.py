@@ -108,14 +108,19 @@ def parse_info(text: str) -> list[dict]:
             head = None
         # A tail-shaped row (chip and device ids, then a PCI-like cell) is never a head, even when its
         # bus is malformed: head rows carry a health word in the second cell.
-        elif (re.match(r"^(\d+)\s+(\S+)$", cells[0]) and not _PCI_BUS_RE.fullmatch(cells[1])
-              and not (re.fullmatch(r"\d+\s+\d+", cells[0]) and ":" in cells[1])):
+        elif (re.match(r"^([0-9]+)\s+(\S+)$", cells[0]) and not _PCI_BUS_RE.fullmatch(cells[1])
+              and not (re.fullmatch(r"[0-9]+\s+[0-9]+", cells[0]) and ":" in cells[1])):
             head = cells
     return chips
 
 
 _WATCH_RE = re.compile(
     r"^\s*([0-9]{1,9})\s+([0-9]{1,9})\s+(\S+)\s+(-?[0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s*$")
+
+
+def _pct(raw: str) -> int | None:
+    value = int(raw)
+    return value if 0 <= value <= 100 else None
 
 
 def parse_watch_line(line: str) -> dict | None:
@@ -125,8 +130,8 @@ def parse_watch_line(line: str) -> dict | None:
         return None
     return {
         "npu": int(m.group(1)), "chip": int(m.group(2)), "temp": int(m.group(4)),
-        "ai_core": int(m.group(5)), "ai_cpu": int(m.group(6)), "ctrl_cpu": int(m.group(7)),
-        "mem_pct": int(m.group(8)), "mem_bw": int(m.group(9)),
+        "ai_core": _pct(m.group(5)), "ai_cpu": _pct(m.group(6)), "ctrl_cpu": _pct(m.group(7)),
+        "mem_pct": _pct(m.group(8)), "mem_bw": _pct(m.group(9)),
     }
 
 
@@ -134,8 +139,10 @@ def parse_proc_mem(text: str) -> list[tuple[int, str, int]]:
     """`npu-smi info -t proc-mem` rows -> (pid, name, bytes)."""
     out = []
     for m in re.finditer(
-            r"Process id:\s*(\d+)\s+Process name:\s*(\S+)\s+Process memory\((B|MB)\):\s*(\d+)", text):
+            r"Process id:\s*([0-9]{1,9})(?![0-9])\s+Process name:\s*(\S+)\s+Process memory\((B|MB)\):\s*([0-9]{1,20})(?![0-9])", text):
         size = int(m.group(4)) * (_MB if m.group(3) == "MB" else 1)
+        if size >= (1 << 64):
+            raise ValueError("unrecognized npu-smi process output")
         out.append((int(m.group(1)), m.group(2), size))
     if len(out) != text.count("Process id:") or (not out and
             not re.search(r"no (?:running )?process(?:es)? (?:found|running)", text, re.IGNORECASE)):
@@ -330,13 +337,16 @@ class AscendCounters:
         )
         if row:
             dev.temp = row.get("temp")
-            dev.util_gpu = float(row["ai_core"])
-            dev.util_mem = float(row["mem_bw"])
+            ai_core = row.get("ai_core")
+            mem_bw = row.get("mem_bw")
+            dev.util_gpu = float(ai_core) if ai_core is not None else None
+            dev.util_mem = float(mem_bw) if mem_bw is not None else None
         speed = _read_sysfs(f"/sys/bus/pci/devices/{chip.pdev}/current_link_speed")
         if speed:
             gen = {"2.5": 1, "5.0": 2, "8.0": 3, "16.0": 4, "32.0": 5}.get(speed.split()[0])
             dev.pcie_gen = gen
-        dev.pcie_width = _int_sysfs(f"/sys/bus/pci/devices/{chip.pdev}/current_link_width")
+        width = _int_sysfs(f"/sys/bus/pci/devices/{chip.pdev}/current_link_width")
+        dev.pcie_width = width if width is not None and width > 0 else None
         return dev
 
     def close(self) -> None:
