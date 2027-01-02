@@ -3228,6 +3228,49 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(len(ollama), 1)
         self.assertIn("qwen3:14b", ollama[0])
 
+    def test_unrelated_ollama_models_cannot_change_runner_context(self):
+        cases = (
+            (("other-b:1b", 4096), ("other-c:1b", 32768), None, None, False),
+            (("other-c:1b", 32768), ("other-b:1b", 4096), None, None, False),
+            (("other-b:1b", 4096), None, None, False),
+            (("other-b:1b", 4096), ("qwen3:14b", 16384), None, 16384, True),
+            (("other-b:1b", 4096), ("other-c:1b", 32768), 8192, 8192, False),
+            (("qwen3:14b", 16384), 8192, 8192, True),
+        )
+        for case in cases:
+            *entries, ctx_flag, expected_ctx, matched_model = case
+            models = [{"name": name, "size": GiB, "size_vram": GiB, "ctx": ctx} for name, ctx in entries]
+            with self.subTest(models=[m["name"] for m in models], ctx_flag=ctx_flag):
+                qwen = gguf("qwen3", block_count=2, context_length=4096, **{
+                    "attention.head_count": 4, "attention.head_count_kv": 2, "embedding_length": 16})
+                cmdline = ["llama-server.exe"]
+                if ctx_flag is not None:
+                    cmdline += ["--ctx-size", str(ctx_flag)]
+                detail = ProcDetail(6, "llama-server.exe", cmdline=cmdline, models=[
+                    MappedModel("blob", 1000, 0, True, ["mapped"], "qwen3:14b", "LLM")])
+                server = ServerInfo("ollama", "http://127.0.0.1:11434", models=models)
+                with patch("gputaskman.llm.read_gguf", return_value=qwen):
+                    view = build_view(detail, GiB, 0, server, server_source="parent")
+                self.assertEqual(len(view.models), 1)
+                self.assertEqual(view.files[0].store_name, "qwen3:14b")
+                self.assertGreater(view.kv_per_token, 0)
+                self.assertEqual(view.n_ctx, expected_ctx)
+                self.assertEqual(view.server_source, "parent")
+                listed = " ".join(view.notes)
+                if matched_model:
+                    self.assertIn("qwen3:14b", listed)
+                    self.assertIn("api", view.files[0].sources)
+                else:
+                    for entry in models:
+                        self.assertIn(entry["name"], listed)
+                    self.assertEqual(view.files[0].sources, ["mapped"])
+                if expected_ctx is None:
+                    self.assertFalse(any(s.kind == "kv" for s in view.segments))
+                    self.assertTrue(any(s.kind == "unknown" for s in view.segments))
+                else:
+                    self.assertEqual(next(s.bytes for s in view.segments if s.kind == "kv"),
+                                     view.kv_per_token * expected_ctx)
+
     def test_runner_and_host_apis_do_not_duplicate_evidence(self):
         qwen = gguf("qwen3", block_count=1, context_length=4096)
         model = MappedModel("blob", 1000, 0, True, ["cmdline"], "qwen3:4b", "LLM")
