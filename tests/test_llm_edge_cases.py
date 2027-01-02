@@ -1,6 +1,7 @@
 """Regression tests for llm.py flag parsing, asymmetric KV cache sizing, label types, and spread division."""
 
 import unittest
+from unittest.mock import patch
 
 from gputaskman import llm
 from gputaskman.gguf import GgufInfo
@@ -54,6 +55,21 @@ class LlmEdgeCaseTests(unittest.TestCase):
         g = GgufInfo(path="m.gguf", file_size=1024, version=3, metadata={"general.basename": 42})
         view = llm.LlmView(models=[g], files=[MappedModel("m.gguf", 1024, None, True)])
         self.assertEqual(view.label(0), "m.gguf")
+
+    def test_server_prober_identity_handles_surrogateescape_api_key(self):
+        ident = llm.ServerProber._identity(8080, "bad\udcffkey", "llama-server", "process")
+        self.assertEqual(ident[:3], (8080, "llama-server", "process"))
+        self.assertIsInstance(ident[3], bytes)
+        self.assertEqual(len(ident[3]), 32)
+
+    def test_merge_api_survives_file_vanishing_between_isfile_and_getsize(self):
+        files = []
+        srv = llm.ServerInfo("llama-server", "http://127.0.0.1:8080", model_path="/tmp/vanished.gguf")
+        with patch("gputaskman.llm.os.path.isfile", return_value=True), \
+                patch("gputaskman.llm.os.path.getsize", side_effect=FileNotFoundError):
+            matched = llm._merge_api(files, srv, None, pid=1)
+        self.assertEqual(matched, [])
+        self.assertEqual(files, [])
 
 
 if __name__ == "__main__":
