@@ -332,6 +332,26 @@ class GgufMalformedMetadataTests(GgufFileTestCase):
                     self.assertEqual(info.arch, "?")
                     self.assertIsNone(info.meta("block_count"))
 
+    def test_malformed_context_length_and_sliding_window_are_unknown(self):
+        # ctx_train is rendered with f"{ctx:,}" in app.py, so a string value must
+        # degrade to unknown (None), never reach the formatter or show as a number.
+        for bad in ("131072", True, 4096.5, -4096, 0, [4096]):
+            with self.subTest(bad=bad):
+                info = GgufInfo(path=self.path, file_size=0, version=3, metadata={
+                    "general.architecture": "llama",
+                    "llama.context_length": bad,
+                    "llama.attention.sliding_window": bad,
+                })
+                self.assertIsNone(info.ctx_train)
+                self.assertIsNone(info.sliding_window)
+        info = GgufInfo(path=self.path, file_size=0, version=3, metadata={
+            "general.architecture": "llama",
+            "llama.context_length": 131072,
+            "llama.attention.sliding_window": 4096,
+        })
+        self.assertEqual(info.ctx_train, 131072)
+        self.assertEqual(info.sliding_window, 4096)
+
     def test_malformed_kv_metadata_returns_none(self):
         base = {
             "general.architecture": "llama",
