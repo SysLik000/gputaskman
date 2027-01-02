@@ -193,9 +193,9 @@ def _gpu_ns(raw) -> int | None:
     """A valid accumulated GPU time, or None when it is malformed (unknown, not 0)."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    if isinstance(raw, float) and not math.isfinite(raw):
+    if not 0 <= raw < (1 << 64):
         return None
-    return int(raw) if raw >= 0 else None
+    return int(raw)
 
 
 def parse_clients(entries: list | None) -> dict[int, dict[int, int | None]]:
@@ -216,12 +216,16 @@ def parse_clients(entries: list | None) -> dict[int, dict[int, int | None]]:
             elapsed = 0
             for u in usage:
                 if not isinstance(u, dict):
-                    continue
+                    elapsed = None
+                    break
                 ns = _gpu_ns(u.get("accumulatedGPUTime"))
                 if ns is None:
                     elapsed = None
                     break
                 elapsed += ns
+                if not 0 <= elapsed < (1 << 64):
+                    elapsed = None
+                    break
         else:
             elapsed = _gpu_ns(e.get("accumulatedGPUTime"))
         out[int(m[1])][cid] = elapsed
