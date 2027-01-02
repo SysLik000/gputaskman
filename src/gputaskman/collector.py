@@ -26,6 +26,8 @@ from .pdh import ENGINE_UNAVAILABLE_REASON, ProcGpu
 from .procinfo import AI_KINDS, ProcDetail, ProcInspector, VllmRole, classify, socket_hosts
 from .tcc import TccAdapter, TccCounters, _pci_identity, tcc_adapters
 from .telemetry import DeviceTelemetry
+from .chromium import (ChromiumAncestry, eligible as chromium_eligible,
+                      read_unix_process_link, resolve_ancestry)
 from .webview import WebViewHost, read_process_link, resolve_webview_host
 
 if sys.platform == "win32":
@@ -70,6 +72,7 @@ class ProcRow:
     cpu: float | None = None  # % of the whole machine from host.py; None until the second sample
     numa: NumaResidency | None = None
     webview_host: WebViewHost | None = None
+    chromium_ancestry: ChromiumAncestry | None = None
 
     @property
     def key(self) -> str:
@@ -740,17 +743,16 @@ class Collector:
                 row.llm.notes.append("Parent-process API locked (401). Parent probes never send the worker's "
                                      "API key; parent server details are skipped.")
 
-        if BACKEND == "wddm":
-            self._add_webview_hosts(local_rows)
+        # Share verified links only within this sample and this PID namespace.
+        read_link = cache(read_process_link if BACKEND == "wddm" else read_unix_process_link)
+        for row in local_rows:
+            if BACKEND == "wddm":
+                row.webview_host = resolve_webview_host(row.detail, read_link)
+            if chromium_eligible(row.detail, row.name):
+                row.chromium_ancestry = resolve_ancestry(
+                    row.pid, row.name, row.detail.create_time, read_link, linux_comm=BACKEND in ("nvml", "wsl"))
         self.inspector.prune(set(procs))
         return snap
-
-    @staticmethod
-    def _add_webview_hosts(rows: list[ProcRow]) -> None:
-        """Resolved again for every sample, so a hint never outlives its evidence. Rows share its lookups."""
-        read_link = cache(read_process_link)
-        for row in rows:
-            row.webview_host = resolve_webview_host(row.detail, read_link)
 
     def _scan_numa(self, rows: list[ProcRow], deep_pids: set[int], topology: C2CTopology,
                    now: float, deadline: float | None) -> None:
@@ -894,7 +896,11 @@ class Collector:
             else:
                 name = raw if raw in ("System", "Idle", "?") or raw.lower().endswith(".exe") else f"{raw}.exe"
                 kind = "kernel" if pid == 4 else classify(ProcDetail(pid, name), g.engines)
-            host_rows.append(ProcRow(pid, name, kind, g, ProcDetail(pid, name), host=True, origin="windows"))
+            row = ProcRow(pid, name, kind, g, ProcDetail(pid, name), host=True, origin="windows")
+            link = hs.links.get(pid)
+            if link is not None and chromium_eligible(row.detail, name):
+                row.chromium_ancestry = resolve_ancestry(pid, name, link.created, hs.links.get)
+            host_rows.append(row)
         # Largest first; Linux rows sit right under the WSL VM row, whose total they share.
         host_rows.sort(key=lambda r: -r.gpu.dedicated)
         at = next((i + 1 for i, r in enumerate(host_rows) if r.kind == "wsl-vm"), 0)

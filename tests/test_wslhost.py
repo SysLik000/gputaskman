@@ -95,6 +95,16 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(sample.adapters[RTX].dedicated, 0)
         self.assertIsNone(sample.adapters[RTX].shared)
 
+    def test_process_links_are_kept_with_the_same_sample(self):
+        sample = parse_line(json.dumps({
+            "s": [["local usage", f"pid_3000_{LUID}", 412]],
+            "n": {"3000": "msedgewebview2", "2000": "WhatsApp"},
+            "p": {"3000": ["msedgewebview2.exe", 100.0, 2000], "2000": ["WhatsApp.exe", 90.0, 1]},
+        }), now=1.0)
+        self.assertEqual(sample.links[3000].created, 100.0)
+        self.assertEqual(sample.links[3000].parent, 2000)
+        self.assertEqual(sample.names[3000], "msedgewebview2")
+
 
 class MatchTests(unittest.TestCase):
     def sample(self, *usages):
