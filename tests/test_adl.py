@@ -278,6 +278,26 @@ class AdlOverdriveNTests(unittest.TestCase):
         self.assertEqual(d.fan, 37)
         self.assertEqual(d.power_w, 100.0)
 
+    def test_pmlog_bounds_percentages_and_pcie_width(self):
+        adl = self._make_adl(_FakeDll(pmlog="ok", pmlog_sensors={
+            8: 61, 15: 101, 19: 0x7fffffff, 41: 0}))
+        d = adl.sample()
+        self.assertIsNotNone(d)
+        self.assertEqual(d.source, "AMD ADL")
+        self.assertEqual(d.temp, 61)
+        self.assertIsNone(d.fan)
+        self.assertIsNone(d.util_gpu)
+        self.assertIsNone(d.pcie_width)
+
+        for sensors, expected in [
+            ({8: 61, 15: 0, 19: 0, 41: 1}, (0, 0, 1)),
+            ({8: 61, 15: 100, 19: 100, 41: 16}, (100, 100, 16)),
+        ]:
+            with self.subTest(sensors=sensors):
+                self.dll.pmlog_sensors = sensors
+                d = adl.sample()
+                self.assertEqual((d.fan, d.util_gpu, d.pcie_width), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

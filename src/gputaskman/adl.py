@@ -157,19 +157,23 @@ class Adl:
             # PMLog has no sensors on pre-RDNA cards (Polaris/GCN 4 and older):
             # fall back to the OverdriveN APIs instead of reporting nothing.
             return self._sample_overdrive_n()
-        def sensor(index):
+        def sensor(index, *, min_value=0, max_value=None):
             item = metrics.sensors[index]
-            return item.value if item.supported and item.value >= 0 else None
+            if not item.supported or item.value < min_value:
+                return None
+            if max_value is not None and item.value > max_value:
+                return None
+            return item.value
         board_power = sensor(73)
         asic_power = sensor(23)
         edge = sensor(_PMLOG_TEMPERATURE_EDGE)
         gfx = sensor(_PMLOG_TEMPERATURE_GFX) if edge is None else None
         return DeviceTelemetry(index=self.index, source="AMD ADL", gfx_clock=sensor(1), mem_clock=sensor(2),
                                temp=edge if edge is not None else gfx, temp_kind="GFX" if gfx is not None else "",
-                               fan=sensor(15), util_gpu=sensor(19),
+                               fan=sensor(15, max_value=100), util_gpu=sensor(19, max_value=100),
                                power_w=board_power if board_power is not None else asic_power,
                                power_kind="board" if board_power is not None else "ASIC" if asic_power is not None else "",
-                               pcie_width=sensor(41))
+                               pcie_width=sensor(41, min_value=1))
 
     def _sample_overdrive_n(self) -> DeviceTelemetry | None:
         """Device telemetry via the OverdriveN APIs, for cards without PMLog.
