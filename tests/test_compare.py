@@ -114,6 +114,18 @@ class CompareTests(unittest.TestCase):
         above, cover = _times(compare_paths(uneven, uneven, threshold_gib=8))
         self.assertEqual((above["candidate"], cover["candidate"]), (9, 10))
 
+    def test_groups_ignore_explicitly_unattributed_vram_bytes(self):
+        baseline = write(self.path("baseline.jsonl"), [snap(0, GiB, [
+            {**proc(1, "worker", 4 * GiB), "vram_attributed": False},
+        ])])
+        candidate = write(self.path("candidate.jsonl"), [snap(0, GiB, [
+            {**proc(1, "worker", GiB), "vram_attributed": True},
+        ])])
+        groups = {g["name"]: g for g in compare_paths(baseline, candidate)["groups"]}
+        self.assertIsNone(groups["worker"]["baseline_peak_vram_bytes"])
+        self.assertEqual(groups["worker"]["candidate_peak_vram_bytes"], GiB)
+        self.assertIsNone(groups["worker"]["change_vram_bytes"])
+
     def test_groups_follow_summary_identity_and_a_one_sided_group_has_no_delta(self):
         baseline = write(self.path("baseline.jsonl"), [snap(0, GiB, [
             proc(1, "worker", GiB), proc(2, "worker", GiB), proc(3, "alpha", GiB), proc(4, "beta", 2 * GiB),
