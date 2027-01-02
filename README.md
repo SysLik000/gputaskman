@@ -74,7 +74,9 @@ gputaskman diff before.json after.json
 ```
 
 For a quick text snapshot, run `gputaskman --once`. Review captures before sharing:
-they can include local paths, command-line arguments, and model names.
+they can include local paths, command-line arguments, and model names. `gputaskman --json` leaves each
+process's command line out; `--json --command-lines` adds it with `--api-key` values hidden (other secrets
+are not detected).
 
 ## Go deeper
 
